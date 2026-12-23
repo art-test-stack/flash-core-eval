@@ -1,0 +1,41 @@
+# HF Kernels (kernel-builder) project configuration — edition 6.
+# Schema-validated only (no build attempted): tomllib + `kernels._rust.Build.open()`
+# from the installed `kernels` package. Validation commands and outputs are recorded
+# in README.md.
+#
+# Project arrangement (K5, coordinator decision recorded in README.md): at edition 6
+# a build.toml has exactly ONE framework section — `[torch]`, `[torch-noarch]` or
+# `[tvm-ffi]` are variants of one serde-flattened enum
+# (kernels-common/src/config/v6.rs @ huggingface/kernels cc2f64b), and
+# `[general].backends` only accepts hardware backends (cann/cpu/cuda/metal/neuron/
+# rocm/tpu/xpu). Mixing `[torch]` with `[torch-noarch]` in one file is rejected by the
+# official validator ("unknown field `torch-noarch`"; probed with kernels 0.19.1).
+# This project builds Metal. CUDA shared-prefix attention is packaged in
+# ../shared_prefix_attention as a separate torch-noarch project.
+
+[general]
+name = "shared-prefix-attn"
+version = 1
+edition = 6
+license = "MIT"
+backends = ["metal"]
+
+[general.hub]
+# Intended Hub namespace (matches the git org of this repo). Hub repo creation and
+# any upload require explicit authorization — NOT performed in this change.
+repo-id = "art-test-stack/shared-prefix-attn"
+
+[torch]
+src = [
+    "torch-ext/torch_binding.cpp",
+    "torch-ext/torch_binding.h",
+]
+
+[kernel.shared_prefix_attn_metal]
+language = "cpp-metal"
+depends = ["torch"]
+include = ["metal"]
+src = [
+    "metal/metal_attn.mm",
+    "metal/shared_prefix_attn.metal",
+]

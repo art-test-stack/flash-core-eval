@@ -1,0 +1,28 @@
+# Local replay uses the original cap. Public runs override it with --questions or --full.
+[defaults]
+max_seq_len = 4096
+seed = 7
+per_task = 23
+
+[[experiments]]
+engine = "nanochat"
+batch_size = 32
+
+[[experiments]]
+engine = "harness"
+batch_size = 8
+
+[[experiments]]
+engine = "lighteval"
+batch_size = 8
+
+[[experiments]]
+strategy = "packed-multi"
+attention_backend = "fa4-varlen-sparse"
+routing = "adaptive"
+batch_size = 96
+max_batch_tokens = 65536
+residency = "device"
+scoring = "rank"
+max_predictor_states = 1024
+return_details = true

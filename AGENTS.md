@@ -1,0 +1,17 @@
+# CORE Eval — Agent instructions
+
+## Scope
+- This is a GREENFIELD implementation. Master was cleaned by the user; no functional package exists at the starting baseline. Build from the new contracts in TODO.md. Do not restore legacy code, migrate old APIs, preserve compatibility with the deleted package, merge PR #1, or repeat cleanup/archival work. Old commits are optional read-only research references, not implementation requirements.
+- Read TODO.md and your assigned task. Implement only that task. Prefer existing upstream algorithms and APIs, the smallest working change, and one implementation per distinct hypothesis. Inspect relevant current/upstream code; no mandatory legacy audit. No speculative frameworks or empty scaffolding.
+- Before an unresolved design, API, dependency, workflow or testing decision, present one concrete choice with options, tradeoffs and recommendation; wait for the user. Proceed directly on settled decisions. Preserve unrelated work in the new codebase.
+- Keep runtime `src/flash_core_eval/` model-agnostic; GPT-Lab glue in benchmarks/. Separate runtime, one-time dataset rendering, and kernel build/export. No compilation or rendering at runtime. Use pinned artifacts; qualify locally before publishing.
+- Dedicated shared-prefix attention consumes contiguous unique Q/K/V plus branch metadata. No paged repacking, gathered copies or generation cache in the dedicated path. Reuse FA3/FA4/Metal machinery and preserve native semantics. Other approaches are distinct comparators, not required production paths. Preserve upstream stock CORE semantics; experimental sampling/metrics are opt-in.
+
+## Parallel development
+- One task, one branch, one worktree, one PR. Verify base SHA and exclusive file ownership before edits. No writes in other worktrees, shared contracts, dependencies, README, TODO.md or exports without assignment. No direct master edits by workers, worker merges, force pushes or history rewrites. Coordinator alone assigns tasks, edits TODO.md, resolves interfaces, verifies diffs and integrates reviewed PRs. Delegate full relevant requirements, exclusions and settled decisions.
+- Use one common benchmark runner, GPT-Lab glue and a reference helper only if needed. No numbered benchmark scripts or unnecessary files. Do not create a new helper, wrapper or test simply to duplicate an existing operation.
+
+## Verification
+- Use small deterministic behavioral tests. Verify actual outputs against pinned upstream references, not the deleted package or source-presence checks. Run relevant checks and inspect the complete diff against the assigned new base. Report changed files, net LOC, actual test results, unsupported/pending checks and deviations. Passing tests alone is not completion; coordinator independently reviews substantive changes.
+- Laptop: <=2 layers, d_model/depth aspect <=32, <=2 query heads, logical context <=258, <=4 input rows per forward including expanded options. Bound padded/packed widths, microbatch/reassemble, record crops/skips. Respect model capacity. No remote GPU provisioning or CUDA runs without explicit authorization. Local MPS is an independent hardware experiment; serialize timing runs. No unapproved publication or performance claims from skipped tests.
+- Temporary files under .tmp/codex/<task>/; M2 results under .tmp/codex/benchmarks/m2/. All outside Git. Remove only your own disposable files. Use isolated environments or non-editable shared dependencies; avoid shared editable installs across worktrees.

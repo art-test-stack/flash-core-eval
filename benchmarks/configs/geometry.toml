@@ -1,0 +1,49 @@
+# Use --study and an eligible full-render artifact. Counts are independent of limits.
+[defaults]
+max_seq_len = 4096
+max_batch_tokens = 65536
+max_predictor_states = 1024
+batch_size = 128
+strategy = "packed-multi"
+attention_backend = "fa4-varlen-sparse"
+questions = 1024
+seed = 7
+
+[[experiments]]
+panel = "lm"
+grid.max_questions_per_forward = [4, 16, 64, 128]
+
+[[experiments]]
+panel = "collapsed"
+grid.max_questions_per_forward = [4, 16, 64, 128]
+
+[[experiments]]
+panel = "long"
+grid.max_questions_per_forward = [4, 16, 64, 128]
+
+[[experiments]]
+panel = "schema"
+grid.max_questions_per_forward = [4, 16, 64, 128]
+
+[[experiments]]
+panel = "mixed"
+questions = 254
+grid.max_questions_per_forward = [4, 16, 64]
+
+[[experiments]]
+panel = "distinct"
+questions = "all"
+
+[[experiments]]
+panel = "one-option"
+questions = "all"
+
+[[experiments]]
+panel = "schema-low"
+questions = 16
+grid.share_prefix = [false, true]
+
+[[experiments]]
+panel = "schema-high"
+questions = 16
+grid.share_prefix = [false, true]

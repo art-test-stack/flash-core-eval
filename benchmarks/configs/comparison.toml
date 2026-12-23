@@ -1,0 +1,25 @@
+[defaults]
+max_per_task = 16
+max_seq_len = 4096
+max_batch_tokens = 65536
+scoring = "exact"
+scoring_backend = "torch"
+
+[[experiments]]
+strategy = "ordinary"
+attention_backend = "native"
+[experiments.grid]
+batch_size = [16, 32, 64, 128]
+
+[[experiments]]
+strategy = "combined"
+attention_backend = "native"
+[experiments.grid]
+batch_size = [16, 32, 64, 128]
+
+[[experiments]]
+strategy = "packed-multi"
+[experiments.grid]
+batch_size = [16, 32, 64, 128]
+attention_backend = ["fa4-mask", "fa4-sparse", "fa4-varlen-mask", "fa4-varlen-sparse"]
+scoring_backend = ["torch", "cuda"]

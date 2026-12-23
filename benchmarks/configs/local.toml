@@ -1,0 +1,18 @@
+[defaults]
+max_seq_len = 64
+batch_size = 4
+seed = 7
+
+[[experiments]]
+strategy = "ordinary"
+attention_backend = "native"
+grid.batch_size = [1, 2, 4]
+
+[[experiments]]
+strategy = "combined"
+routing = "by_question_type"
+attention_backend = "native"
+
+[[experiments]]
+strategy = "packed"
+attention_backend = "torch"

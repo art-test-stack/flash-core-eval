@@ -1,0 +1,27 @@
+# Use the already ordered milestone panel. No second draw or shuffle.
+[defaults]
+max_seq_len = 4096
+
+[[experiments]]
+engine = "nanochat"
+attn_implementation = "sdpa"
+batch_size = 32
+
+# Portable execution on a fixed workload.
+[[experiments]]
+strategy = "auto"
+batch_size = 96
+scoring = "auto"
+grid.return_details = [false, true]
+
+# Optimized fixed limit from the scaling study.
+[[experiments]]
+strategy = "packed-multi"
+attention_backend = "fa4-varlen-sparse"
+routing = "adaptive"
+batch_size = 96
+max_batch_tokens = 65536
+residency = "device"
+scoring = "rank"
+max_predictor_states = 1024
+grid.return_details = [false, true]

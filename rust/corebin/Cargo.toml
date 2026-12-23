@@ -1,0 +1,24 @@
+# corebin: strict reader for the corebin v1 prepared-record format (contract C2).
+#
+# Zero external dependencies on purpose: the crate builds offline
+# (`cargo build --release --offline`) with an isolated target dir, and the
+# sha256 used for integrity validation is implemented in-crate
+# (src/sha256.rs, FIPS 180-4).  Runtime package installation never builds
+# CUDA/Metal kernels; this crate is CPU-only and pure Rust.
+[package]
+name = "corebin"
+version = "0.1.0"
+edition = "2021"
+description = "Strict reader for the corebin v1 prepared CORE record format (core-eval contract C2)"
+license-file = "../../LICENSE"
+
+[lib]
+name = "corebin"
+path = "src/lib.rs"
+
+[[bin]]
+name = "corebin-dump"
+path = "src/bin/corebin_dump.rs"
+
+[profile.release]
+opt-level = 3

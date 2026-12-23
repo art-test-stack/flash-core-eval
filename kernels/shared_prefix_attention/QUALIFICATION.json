@@ -1,0 +1,87 @@
+{
+  "release_label": "v1-rc1",
+  "kernel_version": 1,
+  "proposed_repo_id": "ai-testack/shared-prefix-attention",
+  "proposed_visibility": "public",
+  "repo_type": "kernel",
+  "publication_status": "pending authorization and official Nix release build",
+  "tested_source_revision": "5ebb3161a5691c73a741630459879cd3bbc2688c",
+  "builder_revision": "cc2f64bb00ee6ba65331972d9adf8e31c941c985",
+  "tested_build_method": "official generated setup.py build_kernel development workflow",
+  "tested_artifact_is_official_nix_release_build": false,
+  "implementation_sha256": {
+    "branch_mask.py": "0b643a2b4a5157ace20378bb337ed0375e82b510682e05b72040c5eaa83064af",
+    "sparse_attn.py": "a8ddf7fa1320078c966a01e0046c9f3196af0a67c1d7985654b501c9ea6a608c",
+    "sparse_tiles.py": "b95a34647ee1ecd7132a76996d49b8a9b1a9abd58644e7011b5ff895788a5cc6"
+  },
+  "tested_artifact_files_sha256": {
+    "__init__.py": "44025abb7ab7dc8c9777bfa91850833876bf7cb8f165c4ed3e40f7b865caf03e",
+    "_ops.py": "d115d3c6ae61dbb126f1a5ee92fcaef8aee1b69ad38e1208d0e894008b00c448",
+    "branch_mask.py": "0b643a2b4a5157ace20378bb337ed0375e82b510682e05b72040c5eaa83064af",
+    "metadata.json": "3db630f002c6c7f9156899ea5eb506d47a6cc613b8904d13ef47f645cf8b53b7",
+    "sparse_attn.py": "a8ddf7fa1320078c966a01e0046c9f3196af0a67c1d7985654b501c9ea6a608c",
+    "sparse_tiles.py": "b95a34647ee1ecd7132a76996d49b8a9b1a9abd58644e7011b5ff895788a5cc6"
+  },
+  "tested_environment": {
+    "gpu": "NVIDIA H100 SM90",
+    "precision": "bfloat16",
+    "head_dimension": 128,
+    "torch": "2.11.0",
+    "cuda": "12.8",
+    "python": "3.12",
+    "kernels": "0.14.0",
+    "kernels-data": "0.14.0",
+    "flash-attn-4": "4.0.0b30",
+    "quack-kernels": "0.6.4",
+    "nvidia-cutlass-dsl": "4.6.2"
+  },
+  "real_tensor_qualification": {
+    "q_shape": [
+      589,
+      20,
+      128
+    ],
+    "gqa_kv_shape": [
+      589,
+      4,
+      128
+    ],
+    "mha_kv_shape": [
+      589,
+      20,
+      128
+    ],
+    "max_absolute_error_against_torch": 0.00390625,
+    "unaffected_positions_after_unrelated_root_perturbation": 528
+  },
+  "tp_local_q_kv_heads": [
+    [
+      10,
+      2
+    ],
+    [
+      28,
+      4
+    ],
+    [
+      14,
+      2
+    ]
+  ],
+  "qualified_features": [
+    "real multi-root sparse dispatch",
+    "installed evaluator wheel",
+    "official local loader",
+    "MHA and GQA",
+    "root visibility isolation",
+    "TP2 and TP4 local heads"
+  ],
+  "pending": [
+    "official Nix build and file digest",
+    "HF kernel repository creation permission",
+    "publication authorization",
+    "immutable Hub revision",
+    "clean-cache Hub download and H100 end-to-end execution",
+    "release-artifact D64 verification"
+  ]
+}

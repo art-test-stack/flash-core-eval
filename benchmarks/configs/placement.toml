@@ -1,0 +1,15 @@
+# Apply to each staged 3B and 33B checkpoint independently. TP1 requires sufficient memory.
+[defaults]
+placements = ["1x1", "2x1", "4x1", "1x2", "1x4", "2x2"]
+max_seq_len = 4096
+max_batch_tokens = 65536
+batch_size = 128
+max_questions_per_forward = 4
+
+[[experiments]]
+strategy = "ordinary"
+attention_backend = "native"
+
+[[experiments]]
+strategy = "packed-multi"
+attention_backend = "fa4-varlen-sparse"

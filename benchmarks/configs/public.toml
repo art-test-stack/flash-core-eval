@@ -1,0 +1,4 @@
+# Use the portable FlashCoreEval defaults with an explicit input limit.
+[[experiments]]
+batch_size = 4
+scoring = "auto"

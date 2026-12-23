@@ -1,0 +1,15 @@
+[general]
+name = "shared-prefix-attention"
+version = 1
+edition = 6
+license = "MIT"
+backends = ["cuda"]
+
+[general.cuda]
+python-depends = ["nvidia-cutlass-dsl"]
+
+[general.hub]
+repo-id = "ai-testack/shared-prefix-attention"
+
+[torch-noarch]
+cuda_capabilities = ["9.0"]

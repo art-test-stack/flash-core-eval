@@ -1,0 +1,25 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.DS_Store
+
+# Virtual environments
+.venv
+
+# Disposable checkouts, downloads, logs and caches
+.tmp/
+
+# Benchmark artifacts: raw local JSON/parts stay out of Git; only the results
+# README (verified Hopper summaries + unrun cases) is committed.
+results/*.json
+results/parts/
+
+# rust
+rust/*/target
+
+# Rust build artifacts
+rust/*/target/

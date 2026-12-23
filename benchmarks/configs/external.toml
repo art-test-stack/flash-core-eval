@@ -1,0 +1,6 @@
+[defaults]
+max_seq_len = 258
+batch_size = 4
+
+[[experiments]]
+grid.engine = ["flash", "nanochat", "dclm", "harness", "lighteval"]

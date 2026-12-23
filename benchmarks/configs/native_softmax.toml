@@ -1,0 +1,11 @@
+# The first evaluation warms each cell. Run with --warmups 0 --repeats 3 --evidence PATH.
+[defaults]
+max_seq_len = 4096
+questions = 1024
+seed = 7
+lifecycle = "reused"
+softmax_dtype = "native"
+
+[[experiments]]
+grid.batch_size = [8, 16, 32]
+grid.engine = ["lighteval", "harness"]

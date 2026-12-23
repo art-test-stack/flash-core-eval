@@ -1,0 +1,22 @@
+# corebin_py: optional Python extension module (PyO3) exposing the corebin v1
+# Rust reader as an *importable* module named `corebin_py`.
+#
+# This crate is NOT built by package installation (the runtime never compiles
+# CUDA/Metal kernels, and never compiles at import time either).  Build it
+# explicitly with cargo/maturin (see rust/README.md).  The pyo3 dependency and
+# the maturin-vs-setuptools-rust packaging choice are coordinator-approved
+# decisions; the repository pyproject.toml is intentionally untouched here.
+[package]
+name = "corebin_py"
+version = "0.1.0"
+edition = "2021"
+description = "PyO3 bindings for the corebin v1 Rust reader (core-eval contract C2)"
+license-file = "../../LICENSE"
+
+[lib]
+name = "corebin_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+corebin = { path = "../corebin" }
+pyo3 = { version = "0.23.5", features = ["extension-module"] }

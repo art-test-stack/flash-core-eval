@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flash-core-eval"
+version = "0.1.0b1"
+description = "Fast, numerically faithful CORE evaluation for in-memory LLMs (Apple MPS and Hopper GPUs)."
+readme = {text = """
+# Flash CORE Eval
+
+Run CORE on your in-memory language model during pretraining.
+
+```python
+from flash_core_eval import FlashCoreEval
+
+evaluator = FlashCoreEval(model, tokenizer, max_per_task=128, batch_size=96)
+evaluator.evaluate().print_summary()
+```
+
+[Usage, benchmarks and references](https://github.com/art-test-stack/flash-core-eval#readme)
+""", content-type = "text/markdown"}
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE", "kernels/shared_prefix_attention/NOTICE.md"]
+dependencies = [
+    "torch>=2.6",
+    "filelock>=3",
+    "pyarrow>=15",
+    "numpy>=1.26",
+    "huggingface_hub>=0.24",
+    "datasets>=2.20",
+    "jinja2>=3.1",
+    "pyyaml>=6.0",
+]
+
+[project.urls]
+Repository = "https://github.com/art-test-stack/flash-core-eval"
+
+[project.optional-dependencies]
+# Transformers is loaded lazily for Hugging Face models.
+bench = [
+    "transformers>=4.51",
+]
+hopper = [
+    "flash-attn-4==4.0.0b30",
+    "nvidia-cutlass-dsl==4.6.2",
+    "quack-kernels==0.6.4",
+]
+
+[tool.setuptools]
+packages = ["flash_core_eval", "flash_core_eval.shared_prefix_attention", "dataset"]
+
+[tool.setuptools.package-dir]
+flash_core_eval = "src/flash_core_eval"
+"flash_core_eval.shared_prefix_attention" = "kernels/shared_prefix_attention/torch-ext/shared_prefix_attention"
+dataset = "dataset"

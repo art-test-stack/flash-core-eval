@@ -1,0 +1,69 @@
+[defaults]
+max_seq_len = 4096
+max_batch_tokens = 65536
+batch_size = 64
+strategy = "packed-multi"
+scoring = "exact"
+
+[[experiments]]
+grid.attention_backend = ["fa3-varlen", "fa4-varlen"]
+
+[[experiments]]
+attention_backend = "fa4-varlen-mask"
+grid.share_prefix = [false, true]
+
+[[experiments]]
+attention_backend = "fa4-varlen-sparse"
+grid.routing = ["fixed", "adaptive"]
+
+[[experiments]]
+attention_backend = "direct-fa3"
+grid.direct_schedule = ["one 128", "one 64", "paired 64", "paired 64 narrow", "split packed prefix", "GQA 128", "GQA 128 narrow", "GQA paired", "GQA paired narrow"]
+
+[[experiments]]
+attention_backend = "fa4-mask"
+grid.omit_suffix = [false, true]
+
+[[experiments]]
+strategy = "combined"
+attention_backend = "native"
+grid.scoring_backend = ["torch", "cuda", "triton"]
+
+[[experiments]]
+strategy = "combined"
+attention_backend = "native"
+scoring = "rank"
+grid.scoring_backend = ["torch", "cuda"]
+
+[[experiments]]
+strategy = "ordinary"
+attention_backend = "native"
+grid.compile = ["off", "static", "dynamic"]
+
+[[experiments]]
+strategy = "ordinary"
+attention_backend = "native"
+grid.residency = ["cpu", "device"]
+grid.max_predictor_states = [128, 512, 1024]
+
+[[experiments]]
+attention_backend = "fa4-varlen-sparse"
+max_questions_per_forward = 64
+grid.max_batch_tokens = [16384, 32768, 65536]
+
+# Keep independent rows and their final tokens for the padding contrast.
+[[experiments]]
+strategy = "ordinary"
+attention_backend = "native"
+batch_size = 16
+residency = "device"
+max_predictor_states = 1024
+grid.attn_implementation = ["sdpa", "flash_attention_4"]
+
+[[experiments]]
+batch_size = 16
+residency = "device"
+max_predictor_states = 1024
+share_prefix = false
+omit_suffix = false
+grid.attention_backend = ["fa4-varlen", "fa4-varlen-sparse"]

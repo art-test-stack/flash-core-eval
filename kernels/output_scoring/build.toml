@@ -1,0 +1,32 @@
+# HF Kernels (kernel-builder) project configuration — edition 6.
+# Schema-validated only (no build attempted): tomllib + `kernels._rust.Build.open()`
+# from the installed `kernels` package. Validation commands and outputs are recorded
+# in README.md.
+#
+# Single compiled backend (CUDA) — follows the upstream kernels-community @ 4003e9f
+# `relu` compiled pattern (`[torch]` binding src + one `[kernel.<name>]` per backend,
+# language "cpp-cuda"); `cuda-capabilities` is intentionally left unset (the builder
+# then compiles for all supported capabilities, per the official docs).
+
+[general]
+name = "output-scoring"
+version = 1
+edition = 6
+license = "MIT"
+backends = ["cuda"]
+
+[general.hub]
+# Intended Hub namespace (matches the git org of this repo). Hub repo creation and
+# any upload require explicit authorization — NOT performed in this change.
+repo-id = "art-test-stack/output-scoring"
+
+[torch]
+src = [
+    "torch-ext/torch_binding.cpp",
+    "torch-ext/torch_binding.h",
+]
+
+[kernel.candidate_scores]
+language = "cpp-cuda"
+depends = ["torch"]
+src = ["cuda/candidate_scores.cu"]

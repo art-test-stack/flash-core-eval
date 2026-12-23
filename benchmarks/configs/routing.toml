@@ -1,0 +1,16 @@
+[defaults]
+max_per_task = 256
+batch_size = 32
+max_seq_len = 4096
+max_batch_tokens = 65536
+routing = "by_question_type"
+
+[[experiments]]
+strategy = "combined"
+attention_backend = "native"
+
+[[experiments]]
+strategy = "packed-multi"
+attention_backend = "fa4-sparse"
+grid.scoring_backend = ["torch", "cuda"]
+grid.max_predictor_states = [128, 1024]
