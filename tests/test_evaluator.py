@@ -43,9 +43,12 @@ import flash_core_eval.evaluator as evaluator_mod  # noqa: E402
 from test_data import (  # noqa: E402
     TINY_TASKS,
     TinyTokenizer,
+    artifact,
     make_artifact,
     make_rank_sidecar,
+    prepared,
     tiny_rows,
+    tok,
     tok_ids,
 )
 
@@ -88,21 +91,6 @@ def make_model(vocab=128, max_pos=64, seed=1234, **kw):
 @pytest.fixture(autouse=True)
 def isolate_prepared_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("FCE_CACHE_DIR", str(tmp_path / "prepared-cache"))
-
-
-@pytest.fixture()
-def tok():
-    return TinyTokenizer()
-
-
-@pytest.fixture()
-def artifact(tmp_path):
-    return make_artifact(tmp_path / "art", "cap16", 16, tiny_rows(), TINY_TASKS)
-
-
-@pytest.fixture()
-def prepared(artifact, tok, tmp_path):
-    return load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
 
 
 @pytest.fixture()

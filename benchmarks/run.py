@@ -157,10 +157,11 @@ def _configured_model(adapter, cell):
     if requested not in ("sdpa", "flash_attention_4") or cell.get("attention_backend", "native") != "native":
         raise ValueError("attn_implementation requires native SDPA or padded FlashAttention 4")
     if requested == "flash_attention_4":
-        from importlib.metadata import version
         from transformers.utils import is_flash_attn_4_available
-        if not is_flash_attn_4_available() or version("flash-attn-4") != "4.0.0b45":
-            raise ValueError("padded FA4 requires local flash-attn-4==4.0.0b45")
+        from flash_core_eval.attention import _import_fa4_glue
+        branch_mask, _ = _import_fa4_glue()
+        if not is_flash_attn_4_available() or not branch_mask.fa4_available():
+            raise ValueError(f"padded FA4 requires local flash-attn-4=={branch_mask.FA4_VERSION}")
     model = adapter.model
     previous = model.config._attn_implementation
     try:

@@ -77,6 +77,18 @@ class ModelGeometry:
     head_dim: int | None
     intermediate: int
 
+    @classmethod
+    def from_config(cls, config, width, *, require_heads=False):
+        heads = getattr(config, "num_attention_heads", None) or getattr(config, "n_heads", None)
+        if require_heads and not heads:
+            raise UnsupportedModelError("CUDA batch sizing needs an attention head count or explicit geometry")
+        kv_heads = getattr(config, "num_key_value_heads", None) or getattr(config, "n_kv_heads", None)
+        dim = getattr(config, "head_dim", None) or getattr(config, "d_head", None)
+        if dim is None and heads and width % heads == 0:
+            dim = width // heads
+        intermediate = getattr(config, "intermediate_size", None) or getattr(config, "d_ffn", None)
+        return cls(width, heads or 1, kv_heads or heads or 1, dim, intermediate or 4 * width)
+
 
 @dataclass(frozen=True)
 class Capabilities:
@@ -207,19 +219,9 @@ class ModelAdapter:
 
     def geometry(self) -> ModelGeometry:
         resolve = getattr(self.backend, "geometry", None)
-        if isinstance(resolve, ModelGeometry):
-            return resolve
-        if resolve is not None:
-            return resolve(self.model)
-        config = getattr(self.model, "config", None)
-        width = self.lm_head.weight.shape[1]
-        heads = getattr(config, "num_attention_heads", None) or getattr(config, "n_heads", None)
-        kv_heads = getattr(config, "num_key_value_heads", getattr(config, "n_kv_heads", heads))
-        dim = getattr(config, "head_dim", None) or getattr(config, "d_head", None)
-        if dim is None and heads:
-            dim = width // heads
-        intermediate = getattr(config, "intermediate_size", getattr(config, "d_ffn", 4 * width))
-        return ModelGeometry(width, heads or 1, kv_heads or heads or 1, dim, intermediate)
+        if resolve is None:
+            return ModelGeometry.from_config(getattr(self.model, "config", None), self.lm_head.weight.shape[1])
+        return resolve(self.model) if callable(resolve) else resolve
 
     def supports_linear_projection(self) -> bool:
         """Check the live head before bypassing its forward for selective projection."""
@@ -481,6 +483,7 @@ class HFBackend:
     def capabilities(self, model) -> Capabilities:
         cfg = model.config
         attn0 = model.model.layers[0].self_attn
+        geometry = ModelGeometry.from_config(cfg, model.lm_head.weight.shape[1])
         layer_types = getattr(cfg, "layer_types", None)
         sliding = getattr(cfg, "sliding_window", None) is not None or (
             layer_types is not None and any(lt == "sliding_attention" for lt in layer_types))
@@ -491,7 +494,7 @@ class HFBackend:
             logits_softcap=getattr(cfg, "logits_softcap", None),
             attention_softcap=getattr(cfg, "attn_softcap", None),
             sliding_window=bool(sliding),
-            gqa=int(cfg.num_attention_heads) != int(cfg.num_key_value_heads),
+            gqa=geometry.kv_heads != geometry.heads,
             qk_norm=hasattr(attn0, "q_norm") and hasattr(attn0, "k_norm"),
             head_bias=model.lm_head.bias is not None,
             head_dtype=model.lm_head.weight.dtype,

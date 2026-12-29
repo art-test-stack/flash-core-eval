@@ -4,13 +4,13 @@ from dataclasses import replace
 import pytest
 import torch
 
-from flash_core_eval import FlashCoreEval, load_prepared
+from flash_core_eval import FlashCoreEval
 from flash_core_eval.attention import shared_prefix_attn
 from flash_core_eval.data import _encode_batch, get_bos_token_id, get_eos_token_id
 from flash_core_eval.integrations import torchtitan
 from flash_core_eval.model import ModelGeometry, UnsupportedModelError
 from scoring_reference import forward_selected
-from test_data import TINY_TASKS, TinyTokenizer, make_artifact, tiny_rows
+from test_data import artifact, prepared, tok
 
 pytest.importorskip("torchtitan", minversion="0.5.0")
 from torchtitan.config.parallelism import ParallelismConfig
@@ -35,10 +35,9 @@ def tiny(family, backend):
 
 @pytest.mark.parametrize("family", [llama3, qwen3], ids=["llama3", "qwen3"])
 @torch.no_grad()
-def test_native_and_packed(family, tmp_path):
+def test_native_and_packed(family, tok, prepared):
     torch.manual_seed(7)
     model = tiny(family, "flex")
-    tok = TinyTokenizer()
     adapter = torchtitan(model, tok)
     assert adapter.geometry() == ModelGeometry(32, 2, 1, 16, 64)
     assert adapter.capabilities.qk_norm == (family is qwen3)
@@ -56,11 +55,9 @@ def test_native_and_packed(family, tmp_path):
     torch.testing.assert_close(packed.logits, expected)
     assert model.training and not model._skip_lm_head
 
-    artifact = make_artifact(tmp_path / "data", "cap16", 16, tiny_rows(), TINY_TASKS)
-    ds = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
     ev = FlashCoreEval(adapter, batch_size=4)
-    default = ev.prepare_eval(ds).evaluate(return_details=True)
-    assert ev.prepare_eval(ds, strategy="packed").evaluate(return_details=True) == default
+    default = ev.prepare_eval(prepared).evaluate(return_details=True)
+    assert ev.prepare_eval(prepared, strategy="packed").evaluate(return_details=True) == default
 
 
 def test_varlen_restoration_and_tokenizer(tmp_path):

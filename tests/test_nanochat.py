@@ -4,11 +4,11 @@ from copy import deepcopy
 import pytest
 import torch
 
-from flash_core_eval import FlashCoreEval, load_prepared
+from flash_core_eval import FlashCoreEval
 from flash_core_eval.attention import shared_prefix_attn
 from flash_core_eval.integrations import nanochat
 from scoring_reference import forward_selected
-from test_data import TINY_TASKS, TinyTokenizer, make_artifact, tiny_rows
+from test_data import artifact, prepared, tok
 
 gpt = pytest.importorskip("nanochat.gpt")
 
@@ -29,8 +29,7 @@ def model():
 
 
 @torch.no_grad()
-def test_packed_matches_independent_forwards(model, tmp_path):
-    tok = TinyTokenizer()
+def test_packed_matches_independent_forwards(model, tok, prepared):
     adapter = nanochat(model, tok)
     rows = torch.tensor([[1, 2, 3, 4], [1, 2, 5, 6], [7, 8, 9, 10], [7, 8, 11, 12]])
     expected = model(rows)[:, -1]
@@ -45,16 +44,14 @@ def test_packed_matches_independent_forwards(model, tmp_path):
                                   select=select[:n], attention_op=shared_prefix_attn)
         torch.testing.assert_close(actual.logits, expected[:n])
 
-    artifact = make_artifact(tmp_path / "data", "cap16", 16, tiny_rows(), TINY_TASKS)
-    ds = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
     ev = FlashCoreEval(adapter, batch_size=4)
-    native = ev.prepare_eval(ds).evaluate(return_details=True)
-    assert ev.prepare_eval(ds, strategy="packed-multi").evaluate(return_details=True) == native
+    native = ev.prepare_eval(prepared).evaluate(return_details=True)
+    assert ev.prepare_eval(prepared, strategy="packed-multi").evaluate(return_details=True) == native
 
 
 @torch.no_grad()
-def test_isolation_and_restoration(model):
-    adapter = nanochat(model, TinyTokenizer())
+def test_isolation_and_restoration(model, tok):
+    adapter = nanochat(model, tok)
     model.transformer.h[0].eval()
     cos, sin = model.cos, model.sin
     other = deepcopy(model)

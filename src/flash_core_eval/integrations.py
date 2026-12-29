@@ -59,7 +59,8 @@ class _TitanBackend(CustomBackend):
         return self._check_hidden(input_ids, hidden.unflatten(0, input_ids.shape))
 
     def _attention_kernel(self, sdpa, flash):
-        from torchtitan.models.common.attention.attention import _varlen_attn_dtype
+        if self.varlen:
+            from torchtitan.models.common.attention.attention import _varlen_attn_dtype
 
         def inner(index, q, k, v, *, attention_metadata, scale, enable_gqa):
             if attention_metadata is not None:
@@ -134,6 +135,9 @@ class _SmearPredecessors(torch.overrides.TorchFunctionMode):
         return out
 
 
+_NANO_SOFTCAP = 15.0
+
+
 class _NanoBackend(CustomBackend):
     _single = False
 
@@ -143,7 +147,7 @@ class _NanoBackend(CustomBackend):
     def capabilities(self, model):
         from nanochat.flash_attention import USE_FA3
 
-        return replace(super().capabilities(model), qk_norm=True, logits_softcap=15.,
+        return replace(super().capabilities(model), qk_norm=True, logits_softcap=_NANO_SOFTCAP,
                        sliding_window=any(0 <= left < self.max_context for left, _ in model.window_sizes),
                        attn_impl="fa3" if USE_FA3 else "sdpa")
 
@@ -167,12 +171,11 @@ class _NanoBackend(CustomBackend):
 
         def attention(index, *args, **kwargs):
             layer, _ = self.layers[index]
-            # Bind the original code with a private flash_attn name. Other models
-            # and the training module keep their original globals throughout.
-            fn = type(layer).forward
-            local = SimpleNamespace(flash_attn_func=partial(apply, index))
-            forward = FunctionType(fn.__code__, {**fn.__globals__, "flash_attn": local})
-            return forward(layer, *args, **kwargs)
+            self._flash.flash_attn_func = partial(apply, index)
+            try:
+                return self._forward(layer, *args, **kwargs)
+            finally:
+                del self._flash.flash_attn_func
 
         return attention
 
@@ -210,8 +213,14 @@ def nanochat(model, tokenizer) -> ModelAdapter:
                              model.transformer.h[0].mlp.c_fc.out_features)
 
     def project(head, hidden):
-        return 15 * torch.tanh(head(hidden)[..., :cfg.vocab_size].float() / 15)
+        return _NANO_SOFTCAP * torch.tanh(head(hidden)[..., :cfg.vocab_size].float() / _NANO_SOFTCAP)
 
     backend = _NanoBackend(attention="transformer.h.*.attn", rope=("cos", "sin"), rope_axis=1,
                            geometry=geometry, max_context=cfg.sequence_len, project=project)
+    # All layers share the native forward. Keep its flash_attn binding private.
+    fn = CausalSelfAttention.forward
+    backend._flash = SimpleNamespace()
+    backend._forward = FunctionType(fn.__code__, {**fn.__globals__, "flash_attn": backend._flash},
+                                    fn.__name__, fn.__defaults__, fn.__closure__)
+    backend._forward.__kwdefaults__ = fn.__kwdefaults__
     return ModelAdapter(model, tokenizer, backend=backend)

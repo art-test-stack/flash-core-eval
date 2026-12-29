@@ -45,8 +45,8 @@ def _local_limits(adapter, cfg, scoring, rows, ctx, available_bytes):
     geometry = adapter.geometry()
     width, intermediate = geometry.width, geometry.intermediate
     heads, kv_heads = geometry.heads, geometry.kv_heads
-    # The one-head memory estimate is not evidence of FA4 eligibility.
-    dim = geometry.head_dim or width // heads
+    # Round up for memory estimates only. FA4 requires a known head dimension.
+    dim = geometry.head_dim or (width + heads - 1) // heads
     if cfg.device_mesh.tp_size > 1:
         heads, kv_heads, intermediate = adapter._local_geometry(heads, kv_heads, dim, intermediate)
     groups = defaultdict(list)

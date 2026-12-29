@@ -167,6 +167,8 @@ python -m benchmarks.run --full
 
 The reference Hugging Face path uses a Llama-style decoder with default RoPE, grouped-query attention and a linear vocabulary head. Packed evaluation also needs each attention layer to use the Transformers attention registry. Loading a model with `AutoModelForCausalLM` alone does not establish compatibility.
 
+For [TorchTitan](docs/usage.md#torchtitan) and [nanochat](docs/usage.md#nanochat), pass the eager model and tokenizer to the corresponding binding.
+
 For a custom PyTorch model, the experimental `ModelAdapter` takes paths relative to your eager module. Here each block calls `attention_fn` after applying RoPE. The model reads a static RoPE cache with positions along the first dimension and returns the linear head output directly from `forward()`.
 
 ```python
@@ -182,7 +184,7 @@ evaluator.prepare_eval()
 evaluator.evaluate().print_summary()
 ```
 
-If your model applies a softcap or otherwise transforms the logits after projection, use a dedicated backend. See the [custom model guide](docs/usage.md#custom-pytorch-models) for supported attention signatures.
+For a structured output or transformed logits, supply [`project(head, hidden)`](docs/usage.md#custom-pytorch-models) to reproduce the native projection on selected states.
 
 If you’re integrating a different architecture, we’d like to see how your model calls attention, supplies positions and computes final logits. A small example of those three operations will help us simplify the API while keeping the model’s own forward pass in control.
 
@@ -217,7 +219,3 @@ If Flash CORE Eval makes it into your training loop, a mention in your write-up 
 ## License
 
 [MIT](LICENSE). Upstream dependencies retain [their own licenses](kernels/shared_prefix_attention/NOTICE.md).
-
-## GPT-Lab adapter
-
-The [GPT-Lab adapter](benchmarks/gptlab.py) handles rotary positions and applies GPT-Lab’s logit softcap before scoring. It ships with the repository checkout only. See the [integration example](docs/usage.md#attention-and-rotary-positions).

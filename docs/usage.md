@@ -258,8 +258,8 @@ For a module, only its `forward` is replaced temporarily.
 | FlashAttention | `BTHD` | `causal=True`. Preserves `softmax_scale`, `softcap` and each layer’s `window_size`. |
 
 Use zero dropout during evaluation. Direct PyTorch SDPA is recognized automatically.
-For a head-first SDPA wrapper, set `attention_layout="BHTD"`. Other callables must follow the
-FlashAttention convention above. Pass options explicitly at the call site using
+For SDPA wrappers, set `attention_layout` to `BHTD`, `THD` or `TBHD`. Other callables
+default to the `BTHD` FlashAttention convention. Pass options explicitly using
 keywords after Q, K and V. Do not hide scale or window defaults inside a wrapper.
 The adapter rejects `functools.partial` because substitution would lose bound values.
 A FlashAttention window of `(127, 0)` includes 127 previous tokens plus the current
