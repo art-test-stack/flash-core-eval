@@ -1,10 +1,22 @@
 """Optional bindings for live training models. Dependencies load at binding time."""
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from functools import partial
+from types import FunctionType, SimpleNamespace
+
+import torch
 
 from ._custom import CustomBackend, _replace
 from .layout import _default_positions
 from .model import ModelAdapter, ModelGeometry, UnsupportedModelError
+
+
+def _check_eager(model, name):
+    if any(getattr(m, "_compiled_call_impl", None) is not None for m in model.modules()):
+        raise UnsupportedModelError(f"bind the eager {name} decoder before compilation")
+    device = next(model.parameters()).device
+    if device.type == "meta" or any(p.device != device or hasattr(p, "to_local") for p in model.parameters()):
+        raise UnsupportedModelError(f"{name} requires materialized, unsharded weights on one device")
 
 
 class _TitanTokenizer:
@@ -74,11 +86,7 @@ def torchtitan(model, tokenizer) -> ModelAdapter:
             or not model.layers or model.tok_embeddings is None or model.norm is None or model.lm_head is None
             or len(model.layers) != len(model.config.layers)):
         raise UnsupportedModelError("expected a complete TorchTitan decoder")
-    if any(getattr(m, "_compiled_call_impl", None) is not None for m in model.modules()):
-        raise UnsupportedModelError("bind the eager TorchTitan decoder before compilation")
-    device = next(model.parameters()).device
-    if device.type == "meta" or any(p.device != device or hasattr(p, "to_local") for p in model.parameters()):
-        raise UnsupportedModelError("TorchTitan requires materialized, unsharded weights on one device")
+    _check_eager(model, "TorchTitan")
 
     specs = set()
     for layer in model.layers.values():
@@ -98,4 +106,112 @@ def torchtitan(model, tokenizer) -> ModelAdapter:
                             varlen=kernel is VarlenInnerAttention)
     if isinstance(tokenizer, HuggingFaceTokenizer):
         tokenizer = _TitanTokenizer(tokenizer)
+    return ModelAdapter(model, tokenizer, backend=backend)
+
+
+class _SmearPredecessors(torch.overrides.TorchFunctionMode):
+    """Correct nanochat's x[:, :-1] read only between the smear gate and block zero."""
+
+    def __init__(self, segments):
+        super().__init__()
+        self.segments = segments
+        self.reads = 0
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        if (func is torch.Tensor.__getitem__ and args[0].ndim == 3
+                and args[1] == (slice(None), slice(None, -1))):
+            self.reads += 1
+            s = self.segments
+            live = s[(s[:, 0] > 0) & (s[:, 1] > s[:, 0])]
+            # Independent roots have no predecessor. Siblings all follow their own root.
+            prev = live[:, 2] - 1
+            if s.size(1) == 4:
+                prev = prev + s[live[:, 3].clamp_min(0), 0]
+            dst, src = torch.stack((live[:, 0] - 1, prev)).to(out.device, non_blocking=True)
+            values = args[0].index_select(1, src.clamp_min(0))
+            return out.index_copy(1, dst, values.masked_fill((src < 0)[None, :, None], 0))
+        return out
+
+
+class _NanoBackend(CustomBackend):
+    _single = False
+
+    def compute_dtype(self, model):
+        return model.cos.dtype
+
+    def capabilities(self, model):
+        from nanochat.flash_attention import USE_FA3
+
+        return replace(super().capabilities(model), qk_norm=True, logits_softcap=15.,
+                       sliding_window=any(0 <= left < self.max_context for left, _ in model.window_sizes),
+                       attn_impl="fa3" if USE_FA3 else "sdpa")
+
+    def trunk(self, model, input_ids, positions):
+        if input_ids.size(1) != 1:
+            return super().trunk(model, input_ids, positions)
+        # nanochat requires T > 1 even when only the BOS predictor remains.
+        with ExitStack() as stack:
+            _replace(stack, self, "_single", True)
+            pos = None if positions is None else positions.expand(-1, 2)
+            return super().trunk(model, input_ids.expand(-1, 2), pos)[:, :1]
+
+    def _attention_kernel(self, sdpa, flash):
+        def apply(index, q, k, v, *, causal, window_size):
+            if window_size == (self.max_context, 0):
+                window_size = (-1, 0)
+            if self._single:
+                q, k, v = q[:, :1], k[:, :1], v[:, :1]
+            out = flash(index, q, k, v, causal=causal, window_size=window_size)
+            return out.expand(-1, 2, -1, -1) if self._single else out
+
+        def attention(index, *args, **kwargs):
+            layer, _ = self.layers[index]
+            # Bind the original code with a private flash_attn name. Other models
+            # and the training module keep their original globals throughout.
+            fn = type(layer).forward
+            local = SimpleNamespace(flash_attn_func=partial(apply, index))
+            forward = FunctionType(fn.__code__, {**fn.__globals__, "flash_attn": local})
+            return forward(layer, *args, **kwargs)
+
+        return attention
+
+    def install_attention(self, model, op, segments, positions):
+        with ExitStack() as stack:
+            if segments is not None and len(segments) > 1:
+                mode = _SmearPredecessors(segments.cpu().long())
+                scope = stack.enter_context(ExitStack())
+
+                def start(*_):
+                    scope.enter_context(mode)
+
+                def finish(*_):
+                    scope.close()
+                    if mode.reads != 1:
+                        raise UnsupportedModelError("unexpected nanochat smear operation")
+
+                stack.enter_context(model.smear_gate.register_forward_hook(start))
+                stack.enter_context(model.transformer.h[0].register_forward_pre_hook(finish, prepend=True))
+            stack.enter_context(super().install_attention(model, op, segments, positions))
+            return stack.pop_all()
+
+
+def nanochat(model, tokenizer) -> ModelAdapter:
+    """Bind the unmodified eager nanochat GPT on one device."""
+    from nanochat.gpt import CausalSelfAttention, GPT
+
+    if (type(model) is not GPT or "forward" in vars(model) or not hasattr(model, "smear_gate")
+            or any(type(block.attn) is not CausalSelfAttention or "forward" in vars(block.attn)
+                   for block in model.transformer.h)):
+        raise UnsupportedModelError("expected the native nanochat GPT and attention forwards")
+    _check_eager(model, "nanochat")
+    cfg = model.config
+    geometry = ModelGeometry(cfg.n_embd, cfg.n_head, cfg.n_kv_head, cfg.n_embd // cfg.n_head,
+                             model.transformer.h[0].mlp.c_fc.out_features)
+
+    def project(head, hidden):
+        return 15 * torch.tanh(head(hidden)[..., :cfg.vocab_size].float() / 15)
+
+    backend = _NanoBackend(attention="transformer.h.*.attn", rope=("cos", "sin"), rope_axis=1,
+                           geometry=geometry, max_context=cfg.sequence_len, project=project)
     return ModelAdapter(model, tokenizer, backend=backend)

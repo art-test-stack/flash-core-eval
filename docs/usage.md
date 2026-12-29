@@ -196,6 +196,27 @@ Packed evaluation temporarily replaces the inner attention calls. Native varlen
 requires CUDA. The tokenizer must declare a BOS ID. If the TorchTitan tokenizer
 has none, pass a compatible tokenizer with the checkpoint's intended BOS.
 
+## nanochat
+
+Pass the original eager GPT and tokenizer from your nanochat checkout on one device.
+Keep the compiled training callable separate. No model edits are required.
+
+```python
+from flash_core_eval import FlashCoreEval
+from flash_core_eval.integrations import nanochat
+
+evaluator = FlashCoreEval(nanochat(model, tokenizer), batch_size=128)
+evaluator.prepare_eval()
+
+# Between training steps
+evaluator.evaluate().print_summary()
+```
+
+The binding targets nanochat's `smear_gate` and `flash_attn.flash_attn_func` calls.
+Packed choices read the last embedding of their own prefix. New questions start
+without a predecessor. The selected states use nanochat's vocabulary crop and
+FP32 tanh softcap. Use the default Torch scoring backend.
+
 ## Custom PyTorch models
 
 The path-based `ModelAdapter` API is experimental. Confirm that your model meets the attention, position and output requirements below before using it in a training loop.
