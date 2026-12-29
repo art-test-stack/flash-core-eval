@@ -1,5 +1,4 @@
 """SM90 native FA4 varlen over complete, contiguous question trees."""
-from importlib.metadata import version
 from itertools import accumulate, pairwise
 
 import torch
@@ -72,10 +71,7 @@ def schedule(md, offsets, window, device, dim):
 def _provider(device):
     if device.type != "cuda" or not torch.cuda.is_available() or torch.cuda.get_device_capability(device) != (9, 0):
         raise RuntimeError("native FA4 varlen requires CUDA SM90")
-    if version("flash-attn-4") != bm.FA4_VERSION:
-        raise RuntimeError(f"native FA4 varlen requires flash-attn-4=={bm.FA4_VERSION}")
-    from flash_attn.cute import flash_attn_varlen_func
-    return flash_attn_varlen_func
+    return bm._fa4_interface().flash_attn_varlen_func
 
 
 def bind(seg, pos, device, sparse, cu_seqlens=None):

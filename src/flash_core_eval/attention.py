@@ -493,14 +493,11 @@ def _fa4_resolve_on_artifact(pkg, entry_name: str):
 
 
 def _fa4_varlen_interface():
-    from importlib.metadata import version
     try:
-        if version("flash-attn-4") != "4.0.0b45":
-            raise UnsupportedBackendError("expected flash-attn-4==4.0.0b45")
-        from flash_attn.cute import interface
-    except (ImportError, OSError) as exc:
+        branch_mask, _ = _import_fa4_glue()
+        return branch_mask._fa4_interface()
+    except (ImportError, OSError, RuntimeError, AttributeError) as exc:
         raise UnsupportedBackendError(f"cannot load FA4 varlen: {exc}") from exc
-    return interface
 
 
 def _check_fa4_head_dim(dim, capability):

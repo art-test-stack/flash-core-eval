@@ -32,6 +32,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import cache
+from importlib.metadata import version
 from typing import Optional
 
 import torch
@@ -93,13 +95,20 @@ except Exception:  # pragma: no cover - CPU-only environment
     _HAVE_FA4_DSL = False
 
 
+@cache
+def _fa4_interface():
+    if version("flash-attn-4") != FA4_VERSION:
+        raise RuntimeError(f"expected flash-attn-4=={FA4_VERSION}")
+    from flash_attn.cute import interface
+    return interface
+
+
 def fa4_available() -> bool:
     """True iff the pinned FA4 CuTe DSL (cutlass/cute) is importable here."""
     if not _HAVE_FA4_DSL:
         return False
     try:  # pragma: no cover - requires FA4 install
-        from flash_attn.cute.interface import flash_attn_func  # noqa: F401
-
+        _load_fa4_flash_attn_func()
         return True
     except Exception:
         return False
@@ -361,9 +370,7 @@ else:
 
 def _load_fa4_flash_attn_func():  # pragma: no cover - requires FA4 install
     try:
-        from flash_attn.cute.interface import flash_attn_func
-
-        return flash_attn_func
+        return _fa4_interface().flash_attn_func
     except Exception as e:
         raise RuntimeError(
             "K1 FA4 backend unavailable: the pinned callable "
