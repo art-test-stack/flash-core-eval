@@ -3011,9 +3011,18 @@ def test_automatic_attention_routes_and_fallback(prepared, model, tok, monkeypat
         assert monitor.adapter.geometry().head_dim is None
         with pytest.raises(UnsupportedBackendError, match="head dimension"):
             evaluator_mod._automatic_attention(hopper)
+
+    def validate(dim, dim_v, capability, alignment):
+        assert capability == 9 and dim == dim_v and dim % alignment == 0, "unsupported head dimension"
+
+    monkeypatch.setattr("flash_core_eval.attention._fa4_varlen_interface",
+                        lambda: SimpleNamespace(_validate_head_dims=validate))
+    policy = evaluator_mod._automatic_attention(hopper)
+    with monkeypatch.context() as patch:
         patch.setattr(monitor.adapter.backend, "geometry",
-                      lambda model: ModelGeometry(256, 2, 2, 128, 512), raising=False)
-        policy = evaluator_mod._automatic_attention(hopper)
+                      lambda model: ModelGeometry(24, 2, 2, 12, 64), raising=False)
+        with pytest.raises(UnsupportedBackendError, match="unsupported head dimension"):
+            evaluator_mod._automatic_attention(hopper)
     monkeypatch.setattr(evaluator_mod, "_automatic_attention", lambda monitor: policy)
     routes = []
 

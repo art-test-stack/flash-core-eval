@@ -6,7 +6,6 @@ import torch
 
 from . import branch_mask as bm, sparse_tiles
 
-TILE = 128
 INT_MAX = 2**31 - 1
 
 
@@ -28,11 +27,13 @@ def root_offsets(seg, total):
     return offsets
 
 
-def sparse_fields(md, offsets, window):
+def sparse_fields(md, offsets, window, block_size):
     """CPU tensor fields for the pinned BlockSparseTensorsTorch varlen ABI."""
-    sizes = [(b - a + TILE - 1) // TILE for a, b in pairwise(offsets)]
-    rows = list(accumulate(sizes, initial=0))
-    slots = list(accumulate((m * m for m in sizes), initial=0))
+    tile_m, tile_n = block_size
+    sizes = [(sparse_tiles.ceildiv(b - a, tile_m), sparse_tiles.ceildiv(b - a, tile_n))
+             for a, b in pairwise(offsets)]
+    rows = list(accumulate((m for m, _ in sizes), initial=0))
+    slots = list(accumulate((m * n for m, n in sizes), initial=0))
     if slots[-1] > INT_MAX:
         raise ValueError("int32 sparse index allocation exceeded")
     fields = dict(cu_total_m_blocks=torch.tensor(rows, dtype=torch.int32),
@@ -44,23 +45,28 @@ def sparse_fields(md, offsets, window):
         # Preserve global segment IDs and parent links. Only tile indices restart.
         local = bm.BranchMaskMetadata(
             md.seg_id[a:b], md.seg_prefix_len[a:b], md.positions[a:b], b-a, md.root_segment[a:b])
-        full, partial = sparse_tiles.classify_tiles(local, window, tile_m=TILE, tile_n=TILE)
+        full, partial = sparse_tiles.classify_tiles(local, window, tile_m=tile_m, tile_n=tile_n)
+        nrows, stride = sizes[i]
         for kind, lists in (("mask", partial), ("full", full)):
-            if len(lists) != sizes[i]:
+            if len(lists) != nrows:
                 raise ValueError("unpacked query-block count mismatch")
             counts, indices = fields[kind + "_block_cnt"], fields[kind + "_block_idx"]
             for m, keys in enumerate(lists):
                 counts[0, rows[i]+m] = len(keys)
                 if keys:
-                    start = slots[i] + m * sizes[i]
+                    start = slots[i] + m * stride
                     indices[0, start:start+len(keys)] = torch.tensor(keys, dtype=torch.int32)
     return fields
 
 
-def schedule(md, offsets, window, device):
+def schedule(md, offsets, window, device, dim):
     from flash_attn.cute.block_sparsity import BlockSparseTensorsTorch
-    fields = sparse_fields(md, offsets, window)
-    return BlockSparseTensorsTorch(**{k: t.to(device) for k, t in fields.items()}, block_size=(TILE, TILE))
+    from flash_attn.cute.config import select_sm90_tile
+
+    # FA4 delegates both causality and the window to mask_mod.
+    block_size = select_sm90_tile(dim, dim, is_causal=False, is_local=False, sparse_block_size_q=None)[:2]
+    fields = sparse_fields(md, offsets, window, block_size)
+    return BlockSparseTensorsTorch(**{k: t.to(device) for k, t in fields.items()}, block_size=block_size)
 
 
 def _provider(device):
@@ -85,19 +91,20 @@ def bind(seg, pos, device, sparse, cu_seqlens=None):
 
     def operation(q, k, v, *, scale=None, softcap=None, window=None):
         total, dim, scale, softcap = bm._validate_fa4_inputs(q, k, v, scale, softcap, window)
-        if (total != md.T or q.device != cu.device or dim != TILE or q.shape[1] == 0
+        if (total != md.T or q.device != cu.device or q.shape[1] == 0
                 or q.dtype != torch.bfloat16 or not all(t.is_contiguous() for t in (q, k, v))):
-            raise ValueError("native varlen requires contiguous BF16 [T,H,128] on the bound device and layout")
+            raise ValueError("native varlen requires contiguous BF16 [T,H,D] on the bound device and layout")
         scalar = bm.window_scalar(window)
-        if sparse and scalar not in cache:
-            cache[scalar] = schedule(md, offsets, window, device)
+        key = (dim, scalar)
+        if sparse and key not in cache:
+            cache[key] = schedule(md, offsets, window, device, dim)
         result = dispatch(
             q, k, v, cu_seqlens_q=cu, cu_seqlens_k=cu,
             max_seqlen_q=longest, max_seqlen_k=longest,
             softmax_scale=scale, softcap=None, causal=False, pack_gqa=None, num_splits=1,
             score_mod=None if softcap is None else bm._softcap_with_aux_scalars(softcap),
             mask_mod=bm.branch_mask_mod, aux_tensors=aux, aux_scalars=(bm.cutlass.Int32(scalar),),
-            block_sparse_tensors=cache.get(scalar))
+            block_sparse_tensors=cache.get(key))
         out = result[0] if isinstance(result, (tuple, list)) else result
         if out.shape != q.shape or out.dtype != q.dtype or out.device != q.device:
             raise RuntimeError("unexpected result from native FA4 varlen")

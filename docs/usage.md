@@ -86,8 +86,9 @@ training plan. A capped training artifact cannot supply the full population.
 ## Device and parallel training
 
 An explicit `device` must match the model. The evaluator never moves it.
-- On SM90 with BF16 and head dimension 128, the evaluator uses sparse FA4 for
-  batches with nonempty answer branches and causal variable-length FA4 otherwise.
+- On SM90 with BF16 and a known head dimension supported by FA4, the evaluator
+  uses sparse FA4 for batches with nonempty answer branches and causal
+  variable-length FA4 otherwise.
 - On MPS, it tries the Metal kernel with single-root packing.
 - CPU uses native attention. Other CUDA architectures warn and use native attention.
 
