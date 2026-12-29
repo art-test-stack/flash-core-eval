@@ -145,8 +145,7 @@ def _native_head(adapter: ModelAdapter, compute_dtype: torch.dtype, backend, sco
     lm_head = adapter.lm_head
     if lm_head is None or not hasattr(lm_head, "weight"):
         raise EvaluatorError("model has no lm_head.weight; the C4 adapter requires one")
-    adapted = ("forward" in vars(lm_head) or lm_head._forward_hooks or lm_head._forward_pre_hooks
-               or (type(lm_head) not in (torch.nn.Linear, getattr(adapter.backend, "linear_head_type", None))))
+    adapted = not adapter.supports_linear_projection()
     if adapted and (backend.name != "torch" or scoring == "rank"):
         raise EvaluatorError("adapted heads require exact native Torch projection")
     if adapted and adapter.vocab_range is not None:
@@ -1017,12 +1016,7 @@ def _automatic_attention(monitor):
         if monitor.config.device_mesh.distributed:
             raise UnsupportedBackendError("FA4 requires SM90 on every rank")
         return {}
-    config = getattr(monitor.adapter.model, "config", None)
-    dim = getattr(config, "head_dim", None) or getattr(config, "d_head", None)
-    heads = getattr(config, "num_attention_heads", None) or getattr(config, "n_heads", None)
-    if dim is None and heads:
-        dim = monitor.adapter.lm_head.weight.shape[1] // heads
-    if dim != 128:
+    if monitor.adapter.geometry().head_dim != 128:
         raise UnsupportedBackendError("native FA4 varlen requires head dimension 128")
     return {"attention_backend": "fa4-varlen-sparse", "routing": "adaptive"}
 

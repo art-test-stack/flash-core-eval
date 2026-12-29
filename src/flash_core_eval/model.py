@@ -70,6 +70,15 @@ AttentionOp = Callable[..., torch.Tensor]
 
 
 @dataclass(frozen=True)
+class ModelGeometry:
+    width: int
+    heads: int
+    kv_heads: int
+    head_dim: int | None
+    intermediate: int
+
+
+@dataclass(frozen=True)
 class Capabilities:
     """Declared native features of the wrapped model (C4 capability flags)."""
 
@@ -194,6 +203,30 @@ class ModelAdapter:
         if hasattr(self.backend, "vocab_size"):
             return self.backend.vocab_size
         return int(self.model.config.vocab_size)
+
+    def geometry(self) -> ModelGeometry:
+        resolve = getattr(self.backend, "geometry", None)
+        if resolve is not None:
+            return resolve(self.model)
+        config = getattr(self.model, "config", None)
+        width = self.lm_head.weight.shape[1]
+        heads = getattr(config, "num_attention_heads", None) or getattr(config, "n_heads", None)
+        kv_heads = getattr(config, "num_key_value_heads", getattr(config, "n_kv_heads", heads))
+        dim = getattr(config, "head_dim", None) or getattr(config, "d_head", None)
+        if dim is None and heads:
+            dim = width // heads
+        intermediate = getattr(config, "intermediate_size", getattr(config, "d_ffn", 4 * width))
+        return ModelGeometry(width, heads or 1, kv_heads or heads or 1, dim, intermediate)
+
+    def supports_linear_projection(self) -> bool:
+        """Check the live head before bypassing its forward for selective projection."""
+        head = self.lm_head
+        if "forward" in vars(head) or head._forward_hooks or head._forward_pre_hooks:
+            return False
+        check = getattr(self.backend, "supports_linear_projection", None)
+        if check is not None:
+            return check(self.model)
+        return type(head) in (torch.nn.Linear, getattr(self.backend, "linear_head_type", None))
 
     def _local_geometry(self, heads, kv_heads, dim, intermediate):
         """Bound local Q heads, KV heads and MLP width at preparation time."""
