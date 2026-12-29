@@ -159,8 +159,8 @@ def _configured_model(adapter, cell):
     if requested == "flash_attention_4":
         from importlib.metadata import version
         from transformers.utils import is_flash_attn_4_available
-        if not is_flash_attn_4_available() or version("flash-attn-4") != "4.0.0b30":
-            raise ValueError("padded FA4 requires local flash-attn-4==4.0.0b30")
+        if not is_flash_attn_4_available() or version("flash-attn-4") != "4.0.0b45":
+            raise ValueError("padded FA4 requires local flash-attn-4==4.0.0b45")
     model = adapter.model
     previous = model.config._attn_implementation
     try:

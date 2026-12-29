@@ -66,8 +66,8 @@ def schedule(md, offsets, window, device):
 def _provider(device):
     if device.type != "cuda" or not torch.cuda.is_available() or torch.cuda.get_device_capability(device) != (9, 0):
         raise RuntimeError("native FA4 varlen requires CUDA SM90")
-    if version("flash-attn-4") != "4.0.0b30":
-        raise RuntimeError("native FA4 varlen requires flash-attn-4==4.0.0b30")
+    if version("flash-attn-4") != bm.FA4_VERSION:
+        raise RuntimeError(f"native FA4 varlen requires flash-attn-4=={bm.FA4_VERSION}")
     from flash_attn.cute import flash_attn_varlen_func
     return flash_attn_varlen_func
 

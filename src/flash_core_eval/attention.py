@@ -495,8 +495,8 @@ def _fa4_resolve_on_artifact(pkg, entry_name: str):
 def _fa4_varlen_func():
     from importlib.metadata import version
     try:
-        if version("flash-attn-4") != "4.0.0b30":
-            raise UnsupportedBackendError("expected flash-attn-4==4.0.0b30")
+        if version("flash-attn-4") != "4.0.0b45":
+            raise UnsupportedBackendError("expected flash-attn-4==4.0.0b45")
         from flash_attn.cute import flash_attn_varlen_func
     except ImportError as exc:
         raise UnsupportedBackendError(f"cannot load FA4 varlen: {exc}") from exc
@@ -610,9 +610,7 @@ class FA4AttentionBackend:
                 raise UnsupportedBackendError(
                     f"the FA4 glue is importable but the pinned FA4 DSL is not "
                     f"available in this environment (flash_attn.cute.interface."
-                    f"flash_attn_func; kernels-community @ {branch_mask.KERNELS_COMMUNITY_PIN}, "
-                    f"Dao-AILab/flash-attention @ {branch_mask.DAO_FLASH_ATTENTION_PIN}, "
-                    f"version {branch_mask.FA4_VERSION}, Hub rev {branch_mask.FA4_HUB_REV}): {e}"
+                    f"flash_attn_func, flash-attn-4=={branch_mask.FA4_VERSION}): {e}"
                 ) from e
         if self.name == "fa4-mask":
             module, impl = branch_mask, "in-repo-fa4-glue(branch_mask)"

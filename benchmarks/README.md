@@ -169,7 +169,7 @@ Use the official local artifact loader with `CORE_EVAL_LOCAL_KERNELS` for
 shared attention, `CORE_EVAL_SCORING_KERNEL` for the standalone CUDA head,
 and `CORE_EVAL_FA3_KERNEL` for the FA3 stable ABI. Direct requires the offline
 `core_eval_direct_sm90` extension from `kernels/shared_prefix_attention/fa3`.
-Vanilla FA4 requires flash-attn-4 4.0.0b30. Tiled scoring requires Triton 3.6.0.
+Vanilla FA4 requires flash-attn-4 4.0.0b45. Tiled scoring requires Triton 3.6.0.
 No binary is distributed here. `research/prefix.py` and `research/projection.py`
 isolate KV prefill, LSE composition, fixed-state replay, tile choices and
 candidate reuse. Bind them anew when weights change. Fused NLL takes supplied

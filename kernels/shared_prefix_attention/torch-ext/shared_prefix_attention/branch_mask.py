@@ -36,14 +36,7 @@ from typing import Optional
 
 import torch
 
-# ---------------------------------------------------------------------------
-# Pins (TODO.md §14 K0-FA4 evidence record).
-# ---------------------------------------------------------------------------
-
-KERNELS_COMMUNITY_PIN = "4003e9fbc75c7c769d32ba85c3d3c3c677159ea3"
-DAO_FLASH_ATTENTION_PIN = "9d61d35ba876834539af7df369fbabef1ad1e5d7"
-FA4_VERSION = "4.0.0.beta30"
-FA4_HUB_REV = "6f0a3157b30853ce92fca25800538a57d82383cc"
+FA4_VERSION = "4.0.0b45"
 
 # aux_tensors slot layout (fixed contract with the DSL mask_mod).
 AUX_SEG_ID = 0  # (T,) int32 — segment id per packed token
@@ -62,10 +55,7 @@ _FA4_DTYPES = (torch.bfloat16, torch.float16)
 _INT_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
 
 __all__ = [
-    "KERNELS_COMMUNITY_PIN",
-    "DAO_FLASH_ATTENTION_PIN",
     "FA4_VERSION",
-    "FA4_HUB_REV",
     "AUX_SEG_ID",
     "AUX_SEG_PREFIX_LEN",
     "AUX_ROOT_SEGMENT",
@@ -357,9 +347,7 @@ else:
     def branch_mask_mod(*args, **kwargs):  # pragma: no cover - CPU-only guard
         raise RuntimeError(
             "branch_mask_mod is a CuTe-DSL @cute.jit callback and can only run under the "
-            "pinned FA4 JIT on GPU (kernels-community @ "
-            f"{KERNELS_COMMUNITY_PIN}, Dao-AILab/flash-attention @ {DAO_FLASH_ATTENTION_PIN}, "
-            f"version {FA4_VERSION}, Hub rev {FA4_HUB_REV}). This environment has no "
+            f"pinned flash-attn-4=={FA4_VERSION} JIT on GPU. This environment has no "
             "cutlass/cute DSL, so the callback cannot compile here — by design it is not a "
             "fake Python mask. Use expand_visibility()/build_metadata() for CPU predicate "
             "parity."
@@ -379,10 +367,7 @@ def _load_fa4_flash_attn_func():  # pragma: no cover - requires FA4 install
     except Exception as e:
         raise RuntimeError(
             "K1 FA4 backend unavailable: the pinned callable "
-            "flash_attn.cute.interface.flash_attn_func (kernels-community @ "
-            f"{KERNELS_COMMUNITY_PIN}; flash-attn4 vendored byte-identical from "
-            f"Dao-AILab/flash-attention @ {DAO_FLASH_ATTENTION_PIN}; version {FA4_VERSION}; "
-            f"Hub rev {FA4_HUB_REV}) is not importable in this environment. "
+            f"flash_attn.cute.interface.flash_attn_func (flash-attn-4=={FA4_VERSION}) is not importable. "
             "CPU-only runs can still use build_metadata()/expand_visibility() for predicate "
             f"parity. Original import error: {e!r}"
         ) from e
