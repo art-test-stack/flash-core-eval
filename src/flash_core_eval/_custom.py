@@ -10,7 +10,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .layout import _default_positions, _default_segments
-from .model import Capabilities, UnsupportedModelError, normalize_window, validate_rope
+from .model import Capabilities, ModelGeometry, UnsupportedModelError, normalize_window, validate_rope
 
 
 def _targets(model, path):
@@ -64,8 +64,6 @@ class CustomBackend:
         depth = getattr(cfg, "num_hidden_layers", getattr(cfg, "n_layers", None))
         if depth is not None and depth != len(self.layers):
             raise UnsupportedModelError("attention path must cover every layer")
-        if next(model.parameters()).is_cuda and not getattr(cfg, "num_attention_heads", getattr(cfg, "n_heads", None)):
-            raise UnsupportedModelError("CUDA batch sizing needs config.num_attention_heads or config.n_heads")
         functions = [getattr(obj, name) for obj, name in self.layers]
         if any(not callable(fn) or isinstance(fn, (nn.Module, partial)) for fn in functions):
             raise UnsupportedModelError("attention must target a kernel function without pre-bound arguments")
@@ -79,6 +77,8 @@ class CustomBackend:
         head = self.output_head()
         if type(head) is not nn.Linear:
             raise UnsupportedModelError("custom models require a linear vocabulary head")
+        self.geometry = ModelGeometry.from_config(
+            cfg, head.weight.shape[1], require_heads=next(model.parameters()).is_cuda)
         if self.vocab_size is None:
             self.vocab_size = getattr(cfg, "vocab_size", head.out_features)
         if getattr(cfg, "logits_softcap", None) is not None:
@@ -106,13 +106,11 @@ class CustomBackend:
     def capabilities(self, model):
         head = self.output_head()
         cfg = getattr(model, "config", None)
-        heads = getattr(cfg, "num_attention_heads", getattr(cfg, "n_heads", None))
-        kv_heads = getattr(cfg, "num_key_value_heads", getattr(cfg, "n_kv_heads", heads))
         return Capabilities(
             positional="rope", rope_type="default", native_scale=None, logits_softcap=None,
             attention_softcap=getattr(cfg, "attn_softcap", None),
             sliding_window=getattr(cfg, "sliding_window", None) is not None,
-            gqa=kv_heads != heads, qk_norm=bool(getattr(cfg, "qk_norm", False)),
+            gqa=self.geometry.kv_heads != self.geometry.heads, qk_norm=bool(getattr(cfg, "qk_norm", False)),
             head_bias=head.bias is not None, head_dtype=head.weight.dtype,
             tied_embeddings=bool(getattr(cfg, "tie_word_embeddings", False)),
             max_context=self.max_context, attn_layout=self.attn_layout,

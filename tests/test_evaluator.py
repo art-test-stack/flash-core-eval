@@ -38,7 +38,7 @@ from flash_core_eval.evaluator import (  # noqa: E402
     FlashCoreEval,
 )
 from flash_core_eval.layout import pack_shared_prefix, plan_packed  # noqa: E402
-from flash_core_eval.model import ModelAdapter, UnsupportedModelError, normalize_window  # noqa: E402
+from flash_core_eval.model import ModelAdapter, ModelGeometry, UnsupportedModelError, normalize_window  # noqa: E402
 import flash_core_eval.evaluator as evaluator_mod  # noqa: E402
 from test_data import (  # noqa: E402
     TINY_TASKS,
@@ -1993,6 +1993,16 @@ def test_seeded_task_order_is_independent_of_batches(big_prepared, model, tok):
         assert result.subset_score == fresh.subset_score
 
 
+def test_backend_projection_eligibility(model, tok, monkeypatch):
+    adapter = ModelAdapter(model, tok)
+    assert adapter.supports_linear_projection()
+    monkeypatch.setattr(adapter.backend, "supports_linear_projection", lambda model: False, raising=False)
+    assert not adapter.supports_linear_projection()
+    monkeypatch.setattr(adapter.backend, "supports_linear_projection", lambda model: True)
+    with model.lm_head.register_forward_hook(lambda *args: None):
+        assert not adapter.supports_linear_projection()
+
+
 def test_live_head_replacement_and_adaptation(prepared, model, tok, monkeypatch):
     options = dict(device="cpu", strategy="ordinary", attention_backend="native")
     plan = _plan(model, tok, prepared, **options)
@@ -2836,10 +2846,8 @@ def test_memory_follows_cropped_inputs_not_model_context(monkeypatch):
     # Simulate the long-context BF16 model without allocating weights or using CUDA.
     free = 40 << 30
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, 80 << 30))
-    config = NS(num_hidden_layers=32, num_attention_heads=32, num_key_value_heads=8,
-                head_dim=128, intermediate_size=14336)
-    model = NS(config=config, lm_head=NS(weight=NS(shape=(128000, 4096))))
-    adapter = NS(device=torch.device("cuda"), compute_dtype=torch.bfloat16, model=model, lm_head=model.lm_head,
+    adapter = NS(device=torch.device("cuda"), compute_dtype=torch.bfloat16,
+                 geometry=lambda: ModelGeometry(4096, 32, 8, 128, 14336),
                  vocab_size=128000, vocab_range=None,
                  capabilities=NS(head_dtype=torch.bfloat16, attn_impl="sdpa"))
     scoring = NS(conditional=NS(name="torch"), greedy=NS(name="torch"))
@@ -2995,10 +3003,17 @@ def test_automatic_attention_routes_and_fallback(prepared, model, tok, monkeypat
             monitor.prepare_eval(prepared, **option)
 
     # Exercise the real planner with portable operations standing in for both GPU kernels.
-    hopper = SimpleNamespace(device=torch.device("cuda"), adapter=SimpleNamespace(
-        model=SimpleNamespace(config=SimpleNamespace(head_dim=128))))
+    hopper = SimpleNamespace(device=torch.device("cuda"), adapter=monitor.adapter)
+    assert monitor.adapter.geometry() == ModelGeometry(32, 2, 2, 16, 64)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
-    policy = evaluator_mod._automatic_attention(hopper)
+    with monkeypatch.context() as patch:
+        patch.setattr(model, "config", SimpleNamespace())
+        assert monitor.adapter.geometry().head_dim is None
+        with pytest.raises(UnsupportedBackendError, match="head dimension"):
+            evaluator_mod._automatic_attention(hopper)
+        patch.setattr(monitor.adapter.backend, "geometry",
+                      lambda model: ModelGeometry(256, 2, 2, 128, 512), raising=False)
+        policy = evaluator_mod._automatic_attention(hopper)
     monkeypatch.setattr(evaluator_mod, "_automatic_attention", lambda monitor: policy)
     routes = []
 

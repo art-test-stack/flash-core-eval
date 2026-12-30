@@ -10,7 +10,7 @@ from torch.nn import functional as F
 from flash_core_eval import FlashCoreEval, ModelAdapter, load_prepared
 from scoring_reference import forward_selected
 from flash_core_eval.attention import shared_prefix_attn
-from flash_core_eval.model import UnsupportedModelError
+from flash_core_eval.model import ModelGeometry, UnsupportedModelError
 from test_data import TINY_TASKS, TinyTokenizer, make_artifact, tiny_rows
 
 
@@ -111,6 +111,23 @@ def test_custom_packed_matches_native(sdpa, tmp_path):
     after = ev.evaluate(return_details=True)
     assert after == native.evaluate(return_details=True)
     assert after.predictions != before.predictions
+
+
+def test_geometry_aliases_and_unknown_width():
+    model = TinyLM(True)
+    cfg = model.config
+    cfg.num_attention_heads = cfg.num_key_value_heads = None
+    adapter = spec(True).bind(model, None)
+    assert adapter.geometry() == ModelGeometry(16, 2, 2, 8, 64)
+    assert ModelGeometry.from_config(cfg, 16, require_heads=True) == adapter.geometry()
+    assert not adapter.capabilities.gqa
+    cfg.n_kv_heads = 1
+    assert spec(True).bind(model, None).capabilities.gqa
+    assert ModelGeometry.from_config(cfg, 17).head_dim is None
+    cfg.head_dim = 12
+    assert ModelGeometry.from_config(cfg, 17).head_dim == 12
+    with pytest.raises(UnsupportedModelError, match="head count"):
+        ModelGeometry.from_config(None, 16, require_heads=True)
 
 
 def test_custom_reject_and_restore():

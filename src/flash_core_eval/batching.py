@@ -42,12 +42,11 @@ def _device_budget(adapter, cfg, scoring, native_width, events, width, intermedi
 
 def _local_limits(adapter, cfg, scoring, rows, ctx, available_bytes):
     """Check cropped input widths and collect explicit per-task limits."""
-    config = getattr(adapter.model, "config", None)
-    width = adapter.lm_head.weight.shape[1]
-    heads = getattr(config, "num_attention_heads", getattr(config, "n_heads", 1))
-    kv_heads = getattr(config, "num_key_value_heads", getattr(config, "n_kv_heads", heads))
-    dim = getattr(config, "head_dim", None) or getattr(config, "d_head", None) or width // heads
-    intermediate = getattr(config, "intermediate_size", getattr(config, "d_ffn", 4 * width))
+    geometry = adapter.geometry()
+    width, intermediate = geometry.width, geometry.intermediate
+    heads, kv_heads = geometry.heads, geometry.kv_heads
+    # Round up for memory estimates only. FA4 requires a known head dimension.
+    dim = geometry.head_dim or (width + heads - 1) // heads
     if cfg.device_mesh.tp_size > 1:
         heads, kv_heads, intermediate = adapter._local_geometry(heads, kv_heads, dim, intermediate)
     groups = defaultdict(list)
