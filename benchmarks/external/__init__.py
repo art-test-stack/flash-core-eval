@@ -1,35 +1,54 @@
 """Fixed token requests, native provider scoring and common CORE reporting."""
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from functools import cache
-from statistics import mean
 from hashlib import sha256
-from pathlib import Path
 from importlib.util import find_spec
+from pathlib import Path
+from statistics import mean
+from time import perf_counter
+from types import SimpleNamespace
 import math
+import re
 
 import torch
 
-from flash_core_eval.data import seeded_order
+from flash_core_eval.data import get_bos_token_id, get_pad_token_id, seeded_order
+from flash_core_eval.model import HFBackend
 from flash_core_eval.results import TaskAggregate
 from benchmarks.metrics import Evidence, QuestionAudit
+from benchmarks.reference import native_logits
 
 
-def _probe_limit(lengths, vocab, element_bytes, available, *, harness):
-    """Bound live full-head tensors. The providers still perform their own probes."""
-    width = lengths[0]
-    if harness:
-        # Repeated probe retains its previous FP32 result alongside the new
-        # native logits, FP32 conversion (BF16 only) and FP32 log-softmax.
-        return available // (width * vocab * (14 if element_bytes == 2 else 12))
-    # LightEval retains both FP32 tensors from batch one during the next
-    # forward and cast. Later batches are no wider, given native sorting.
-    # Its collator rounds document counts in eights (one choice per doc).
-    upper = available // (width * vocab * 8)
-    for n in range(upper - upper % 8, 0, -8):
-        second = lengths[n] * min(n, len(lengths)-n) if n < len(lengths) else 0
-        if (8 * n * width + (6 if element_bytes == 2 else 4) * second) * vocab <= available:
-            return n
-    return 0
+class ReplayModel(torch.nn.Module):
+    """Expose native logits to providers that expect a Transformers model."""
+
+    def __init__(self, adapter):
+        super().__init__()
+        from transformers import PretrainedConfig
+
+        self.native = adapter.model
+        self.adapter = adapter
+        self.device = adapter.device
+        self.config = PretrainedConfig(vocab_size=adapter.vocab_size, tie_word_embeddings=False)
+        self.config.use_cache = False
+
+    def tie_weights(self):
+        # Harness must leave the existing weights and ties intact.
+        pass
+
+    def forward(self, input_ids, use_cache=False):
+        return SimpleNamespace(logits=native_logits(self.adapter, input_ids))
+
+
+def replay(adapter):
+    if isinstance(adapter.backend, HFBackend):
+        return adapter
+    ids = SimpleNamespace(vocab_size=adapter.vocab_size, bos_token_id=get_bos_token_id(adapter.tokenizer),
+                          pad_token_id=get_pad_token_id(adapter.tokenizer), chat_template=None)
+    return SimpleNamespace(model=ReplayModel(adapter), tokenizer=ids, device=adapter.device,
+                           compute_dtype=adapter.compute_dtype, eval_mode=adapter.eval_mode,
+                           capabilities=adapter.capabilities, vocab_size=adapter.vocab_size, fixed_token_ids=True)
 
 
 def cuda_workspace(device):
@@ -43,8 +62,24 @@ def cuda_workspace(device):
     return dict(free_bytes=free, reserved_bytes=reserved, allocated_bytes=allocated, cached_bytes=cached)
 
 
-def _likelihood(adapter, groups, provider, context, max_rows, audit, sizing, softmax_dtype="float32"):
-    if adapter.model.lm_head.weight.shape[0] != adapter.vocab_size:
+@contextmanager
+def timed_probe(probe, device, width):
+    if "history" not in probe:
+        yield
+        return
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    start = perf_counter()
+    yield
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    probe["history"].append(dict(width=width, start=probe["start"], selected=probe["selected"],
+                                 seconds=perf_counter() - start))
+
+
+def _likelihood(adapter, groups, provider, context, max_rows, audit, sizing, softmax_dtype="float32", *,
+                single_pass=False):
+    if not getattr(adapter, "fixed_token_ids", False) and adapter.model.lm_head.weight.shape[0] != adapter.vocab_size:
         raise ValueError("provider cannot trim a padded vocabulary")
     rows = [r for group in groups for r in group]
     requests = [(list(r.token_ids[:r.score_start]), list(r.token_ids[r.score_start:r.score_end])) for r in rows]
@@ -65,18 +100,11 @@ def _likelihood(adapter, groups, provider, context, max_rows, audit, sizing, sof
         physical = [[i] for i in sorted(range(len(rows)), key=lambda i: -rows[i].score_end)]
     lengths = [rows[indices[0]].score_end - int(provider.OMIT_LAST) for indices in physical]
     probe = {}
-    if max_rows == "auto":
+    if isinstance(max_rows, str):
+        probe["width"] = lengths[0]
         if adapter.device.type == "cuda":
-            memory = sizing["memory"] = cuda_workspace(adapter.device)
-            bound = _probe_limit(lengths, adapter.vocab_size, adapter.compute_dtype.itemsize,
-                                 memory["free_bytes"] + memory["cached_bytes"], harness=provider.OMIT_LAST)
-            if not bound:
-                raise MemoryError("insufficient full-head workspace for automatic batching")
-            # Keep the original probe ceiling subject to the live safety limit.
-            # The runner separately checks the actual resulting batch shapes.
-            probe.update(memory, bound=min(bound, sizing.setdefault("probe_bound", bound)), width=lengths[0])
-        else:
-            probe["bound"] = 4
+            sizing["memory"] = cuda_workspace(adapter.device)
+            probe.update(sizing["memory"])
     batches, probes, traces = [], [], {}
     native = {}
     offset = 0
@@ -90,6 +118,8 @@ def _likelihood(adapter, groups, provider, context, max_rows, audit, sizing, sof
             raise ValueError("provider changed the scoring vocabulary or sequence")
         bi = len(batches)
         batches.append(tuple(ids.shape))
+        if not audit:
+            return
         if offset + len(ids) > len(lengths) or not len(ids) or ids.shape[1] != lengths[offset]:
             raise ValueError("provider changed the batch width")
         for i, tokens in enumerate(ids.tolist()):
@@ -114,8 +144,8 @@ def _likelihood(adapter, groups, provider, context, max_rows, audit, sizing, sof
         params = [(m, k, p, p.requires_grad) for m in adapter.model.modules()
                   for k, p in m.named_parameters(recurse=False, remove_duplicate=False)]
         try:
-            score = provider.bind(adapter, context, max_rows, requests, observe if audit else None, probe,
-                                  softmax_dtype)
+            collect = audit or (single_pass and probe)
+            score = provider.bind(adapter, context, max_rows, requests, observe if collect else None, probe, softmax_dtype)
         finally:
             for module, name, param, grad in params:
                 if getattr(module, name) is not param:
@@ -128,6 +158,8 @@ def _likelihood(adapter, groups, provider, context, max_rows, audit, sizing, sof
         batches.clear()
         probes.clear()
         traces.clear()
+        if single_pass and probe:
+            probe["history"] = []
         if audit and softmax_dtype is None:
             native.clear()
             diagnostic = sizing["fp32_diagnostic"] = dict(loss_failures=0, match_failures=0, max_mean_error=0.)
@@ -165,11 +197,12 @@ def _check_source(module, digest):
 
 
 def prepare(adapter, dataset, provider, *, context=258, max_rows=4, seed=None, audit=False, sizing=None,
-            softmax_dtype="float32"):
+            softmax_dtype="float32", single_pass=False):
     likelihood = hasattr(provider, "bind")
     if softmax_dtype not in ("float32", "native") or (not likelihood and softmax_dtype == "native"):
         raise ValueError("softmax_dtype must be 'float32' or, for Harness and LightEval, 'native'")
-    auto = likelihood and max_rows == "auto"
+    auto = likelihood and (max_rows == "auto" or (
+        single_pass and provider.OMIT_LAST and re.fullmatch(r"auto:[1-9][0-9]*", str(max_rows))))
     if context < 1 or (not auto and (type(max_rows) is not int or max_rows < 1)):
         raise ValueError("invalid replay limits")
     if adapter.device.type != "cuda" and (context > 258 or (not auto and min(max_rows, dataset.n_rows) > 4)):
@@ -177,9 +210,13 @@ def prepare(adapter, dataset, provider, *, context=258, max_rows=4, seed=None, a
     if hasattr(provider, "SOURCE"):
         _check_source(*provider.SOURCE)
     groups = defaultdict(list)
+    cropped = []
     for row in dataset.rows():
-        if row.cropped or not 1 <= row.score_start < row.score_end <= len(row.token_ids) <= context:
+        if ((row.cropped and not single_pass)
+                or not 1 <= row.score_start < row.score_end <= len(row.token_ids) <= context):
             raise ValueError(f"replay requires intact targets and context for {row.question_id}")
+        if row.cropped:
+            cropped.append(dict(question_id=row.question_id, option=row.option))
         groups[row.question_id].append(row)
     tasks = {q: rows[0].task for q, rows in groups.items()}
     order = list(groups) if seed is None else seeded_order(tasks, seed)
@@ -190,7 +227,7 @@ def prepare(adapter, dataset, provider, *, context=258, max_rows=4, seed=None, a
     if likelihood:
         run, batches, probes, probe, unpadded = _likelihood(
             adapter, ordered, provider, context, max_rows, audit, {} if sizing is None else sizing,
-            None if softmax_dtype == "native" else softmax_dtype)
+            None if softmax_dtype == "native" else softmax_dtype, single_pass=single_pass)
     else:
         run = provider.prepare(adapter, ordered, context, max_rows, audit=audit)
     table = {t["task"]: t for t in dataset.task_table}
@@ -240,7 +277,7 @@ def prepare(adapter, dataset, provider, *, context=258, max_rows=4, seed=None, a
                 if audit:
                     records.append(QuestionAudit(q, first.task, first.kind, first.gold, len(rows), winner,
                         ok, scores, [(r.score_start, r.score_end) for r in rows], [list(r.token_ids) for r in rows],
-                        [False] * len(rows), traces, losses, tokens, option_ids=[r.option for r in rows],
+                        [r.cropped for r in rows], traces, losses, tokens, option_ids=[r.option for r in rows],
                         score_source="native mean, diagnostic tokens" if likelihood else (
                             "diagnostic logits" if decision is not None else "observed")))
             if next(events, None) is not None:
@@ -248,11 +285,12 @@ def prepare(adapter, dataset, provider, *, context=258, max_rows=4, seed=None, a
         load = dict(revision=provider.REVISION)
         if auto:
             load["probe"] = dict(probe)
-        if audit:
+        if audit or (single_pass and auto):
             if likelihood:
                 shapes = list(batches)
             load.update(input_shapes=shapes, probe_shapes=list(probes) if likelihood else [],
                         unpadded=unpadded if likelihood else sum(len(r.token_ids) for rows in ordered for r in rows))
+        if audit:
             complete = Counter()
             for record in records:
                 indices = {b for b,_ in record.batch_rows}
@@ -266,7 +304,7 @@ def prepare(adapter, dataset, provider, *, context=258, max_rows=4, seed=None, a
             acc = mean(values)
             per_task[task] = TaskAggregate(task, entry["type"], len(values), sum(values), acc, baseline,
                 (acc - baseline) / (1 - baseline), entry["N_t"], entry["n_selected"])
-        return Evidence(per_task, dataset.config, records, decisions, predictions, load=load,
+        return Evidence(per_task, dataset.config, records, decisions, predictions, cropped=cropped, load=load,
                         selection="stock" if seed is None else "seeded")
 
     return evaluate

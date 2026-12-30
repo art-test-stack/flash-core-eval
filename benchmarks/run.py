@@ -1,6 +1,6 @@
 """Interleave public CORE evaluations on one fixed workload and live checkpoint."""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import contextmanager, nullcontext
 import gc
 from functools import partial
@@ -96,10 +96,28 @@ def grouped_questions(evidence):
     )
 
 
-def check_execution(result, cell, reference):
+def _decision_targets(reference, dataset):
+    if reference.audit is not None:
+        for a in reference.audit:
+            target = a.token_ids[0][slice(*a.score_spans[0])] if a.kind == "lm" else None
+            yield a.question_id, a.task, a.gold, a.option_ids, target
+        return
+    # Timed nanochat returns decisions without a token-loss audit. Check them against the prepared rows.
+    groups = defaultdict(list)
+    for i, q in enumerate(dataset.question_ids):
+        groups[q].append(i)
+    for q, indices in groups.items():
+        row = dataset.row(indices[0])
+        target = list(row.token_ids[row.score_start:row.score_end]) if row.kind == "lm" else None
+        yield q, row.task, row.gold, [int(dataset.options[i]) for i in indices], target
+
+
+def check_execution(result, cell, reference, *, expected_crops=(), dataset=None):
     """Check returned coverage and validity without gating on numerical agreement."""
-    if (result.skipped or result.cropped
-            or (result.decisions is not None and len(result.decisions) != len(reference.audit))
+    expected = len(reference.audit) if reference.audit is not None else len(set(dataset.question_ids))
+    crops = sorted([r["question_id"], r["option"]] for r in result.cropped or ())
+    if (result.skipped or crops != sorted(expected_crops)
+            or (result.decisions is not None and len(result.decisions) != expected)
             or set(result.per_task) != set(reference.per_task)
             or any(t.n_evaluated != reference.per_task[q].n_evaluated for q, t in result.per_task.items())):
         raise ValueError("incomplete question or scoring coverage")
@@ -114,26 +132,27 @@ def check_execution(result, cell, reference):
         raise ValueError("aggregate differs from task scores")
     if cell.get("engine", "flash") == "flash":
         counts = result.counts
-        if (counts.questions_evaluated != len(reference.audit) or counts.questions_skipped or counts.cropped_rows
+        if (counts.questions_evaluated != expected or counts.questions_skipped
+                or counts.cropped_rows != len(expected_crops)
                 or counts.questions_correct != sum(t.n_correct for t in result.per_task.values())):
             raise ValueError("inconsistent aggregate coverage")
         if result.decisions is None:
             return
     correct = Counter()
-    for a in reference.audit:
-        decision = result.decisions.get(a.question_id)
-        options = (-1,) if a.kind == "lm" else a.option_ids
+    for q, task, gold, options, target in _decision_targets(reference, dataset):
+        decision = result.decisions.get(q)
+        if target is not None:
+            options = (-1,)
         if not decision or len(decision) != 2 or decision[0] not in options or not isinstance(decision[1], bool):
             raise ValueError("missing or invalid question decision")
-        if a.kind == "lm" and cell.get("engine", "flash") in ("flash", "nanochat"):
-            if not result.predictions or len(result.predictions.get(a.question_id, ())) != len(a.greedy_tokens):
+        if target is not None and cell.get("engine", "flash") in ("flash", "nanochat"):
+            if not result.predictions or len(result.predictions.get(q, ())) != len(target):
                 raise ValueError("incomplete greedy token coverage")
-            start, end = a.score_spans[0]
-            if decision[1] != (result.predictions[a.question_id] == a.token_ids[0][start:end]):
+            if decision[1] != (result.predictions[q] == target):
                 raise ValueError("inconsistent greedy decision")
-        elif a.kind != "lm" and decision[1] != (decision[0] == a.gold):
+        elif target is None and decision[1] != (decision[0] == gold):
             raise ValueError("inconsistent option decision")
-        correct[a.task] += decision[1]
+        correct[task] += decision[1]
     if any(t.n_correct != correct[q] for q, t in result.per_task.items()):
         raise ValueError("inconsistent question totals")
 
@@ -310,6 +329,66 @@ def _measure(device, placement, operation, *, memory=False):
         peak = torch.cuda.max_memory_allocated(device)
         usage = dict(allocated=peak, increase=peak-allocated, reserved=torch.cuda.max_memory_reserved(device))
     return result, placement.maximum(elapsed, device), placement.all_values(usage) if memory else []
+
+
+def single_pass(adapter, dataset, engine, *, checkpoint, batch_size=8, reference=None):
+    """Measure one prepared pass against a native or grouped nanochat reference."""
+    if engine not in ("native", "flash", "nanochat", "harness", "lighteval"):
+        raise ValueError("unknown single-pass engine")
+    context = _context({}, adapter)
+    counts = Counter(dict(zip(dataset.question_ids, dataset.tasks, strict=True)).values())
+    if not counts or counts != {t["task"]: t["n_selected"] for t in dataset.task_table}:
+        raise ValueError("question coverage differs from the prepared manifest")
+    if not isinstance(checkpoint, str) or not checkpoint.strip():
+        raise ValueError("provide the identity of the loaded checkpoint")
+    source = dataset.content_digest()
+    dataset, excluded = workload.scorable(dataset, context)
+    crops = [[dataset.question_ids[i], int(dataset.options[i])] for i in dataset.cropped.nonzero().flatten().tolist()]
+    identity = dict(checkpoint=checkpoint, workload=dataset.content_digest() if excluded else source,
+                    source_workload=source, config=dataset.config, context=context, dtype=str(adapter.compute_dtype),
+                    excluded_question_ids=excluded, cropped_rows=crops)
+    baseline = engine == "native" or (engine == "nanochat" and reference is None)
+    if not baseline and (reference is None or reference.load != identity):
+        raise ValueError("provide the native reference or grouped nanochat result for this checkpoint and workload")
+    if engine == "nanochat":
+        batch_size = max(Counter(dataset.question_ids).values())
+
+    def prepare(data):
+        if engine == "native":
+            return partial(native_reference, adapter, data, max_context=context, audit=True)
+        if engine == "flash":
+            return FlashCoreEval(adapter, batch_size=batch_size).prepare_eval(data, residency="device")
+        replay = _resolve(dict(engine=engine, batch_size=batch_size), data, {})
+        return replay(external.replay(adapter), data, single_pass=True)
+
+    sample = workload.warmup(dataset)
+    if sample is not None:
+        _run(prepare(sample), return_details=True)
+    plan = prepare(dataset)
+    result, elapsed, memory = _measure(adapter.device, Placement(), partial(_run, plan, return_details=True),
+                                       memory=True)
+    report = dict(identity, engine=engine, seconds=elapsed,
+                  per_task={k: vars(v) for k, v in result.per_task.items()},
+                  peak_bytes=memory[0]["allocated"] if memory else None,
+                  questions=len(result.decisions), questions_per_second=len(result.decisions) / elapsed,
+                  aggregate=result.aggregate, decisions=result.decisions, predictions=result.predictions)
+    if engine == "flash":
+        cfg = plan._plan.config
+        report.update(batch_size=batch_size, attention=cfg.attention_backend, routing=cfg.routing,
+                      scoring=cfg.scoring, residency=cfg.residency, warnings=result.warnings)
+    elif engine != "native":
+        report.update(batch_size=batch_size, **result.load)
+        if "probe" in report:
+            report["probe_seconds"] = sum(p["seconds"] for p in report["probe"]["history"])
+            report["seconds_without_probes"] = elapsed - report["probe_seconds"]
+    if baseline:
+        result.load = identity
+        reference = result
+    report["reference_engine"] = "nanochat" if reference.audit is None else "native"
+    check_execution(result, dict(engine=engine), reference, expected_crops=crops, dataset=dataset)
+    if not baseline:
+        report["drift"] = timed_drift(reference, result)
+    return result, report
 
 
 def _batch_report(cell, tasks, per_rank):

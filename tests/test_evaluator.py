@@ -2013,6 +2013,60 @@ def test_live_head_replacement_and_adaptation(prepared, model, tok, monkeypatch)
     assert plan.evaluate(return_details=True).decisions == baseline.decisions
 
 
+def test_single_pass_reuses_native_reference(prepared, model, tok, monkeypatch):
+    from benchmarks import run
+
+    adapter = ModelAdapter(model, tok)
+    calls = []
+    native = run.native_reference
+    evaluate = FlashCoreEval.evaluate
+
+    def observe(fn, *args, **kwargs):
+        result = fn(*args, **kwargs)
+        calls.append((fn.__name__, len(result.decisions)))
+        return result
+
+    monkeypatch.setattr(run, "native_reference", lambda *a, **k: observe(native, *a, **k))
+    monkeypatch.setattr(FlashCoreEval, "evaluate", lambda *a, **k: observe(evaluate, *a, **k))
+    reference, _ = run.single_pass(adapter, prepared, "native", checkpoint="tiny")
+    _, report = run.single_pass(adapter, prepared, "flash", checkpoint="tiny", batch_size=4, reference=reference)
+    assert calls == [("native_reference", 3), ("native_reference", 4), ("evaluate", 3), ("evaluate", 4)]
+    assert report["decisions"] == reference.decisions
+    assert report["drift"]["aggregate"]["signed_drift"] == 0
+    with pytest.raises(ValueError, match="native reference"):
+        run.single_pass(adapter, prepared, "flash", checkpoint="other", reference=reference)
+    prepared.token_ids[1] += 1
+    with pytest.raises(ValueError, match="native reference"):
+        run.single_pass(adapter, prepared, "flash", checkpoint="tiny", reference=reference)
+
+
+@pytest.mark.parametrize("choices", [["Q0? ", "Q0? AB"], ["Q0? A", "Q0? " + "B" * 64]],
+                         ids=["empty-gold", "lost-predictor"])
+def test_single_pass_keeps_intact_crops_and_excludes_whole_questions(tmp_path, model, tok, choices):
+    from benchmarks import run
+
+    rows = tiny_rows()
+    rows[0].update(choices=choices, gold=0)
+    rows[-1].update(prompt="P" * 80, full="P" * 80 + " ans")
+    root = make_artifact(tmp_path / "data", "cap16", 16, rows, TINY_TASKS)
+    data = load_prepared(root, "cap16", tokenizer=tok, max_context=64)
+    adapter = ModelAdapter(model, tok)
+    source = data.content_digest()
+    ref, native = run.single_pass(adapter, data, "native", checkpoint="tiny")
+    result, report = run.single_pass(adapter, data, "flash", checkpoint="tiny", batch_size=4, reference=ref)
+    assert data.content_digest() == report["source_workload"] == source
+    assert report["workload"] == native["workload"] != source
+    assert report["excluded_question_ids"] == ["mcq/0"]
+    assert report["cropped_rows"] == [["lmq/0", 0]]
+    assert set(result.decisions) == set(ref.decisions) == {"mcq/1", "schemaq/0", "lmq/0"}
+    assert result.predictions["lmq/0"] == ref.predictions["lmq/0"]
+    assert len(ref.predictions["lmq/0"]) == len(" ans")
+    with pytest.raises(ValueError, match="coverage"):
+        run.check_execution(result, {}, ref)
+    with pytest.raises(ValueError, match="preparation context"):
+        run.single_pass(ModelAdapter(make_model(max_pos=128), tok), data, "native", checkpoint="other")
+
+
 def test_nanochat_stock(model, tok):
     pytest.importorskip("nanochat.core_eval")
     from benchmarks.external import nanochat
@@ -2082,15 +2136,46 @@ def test_fixed_replay(prepared, model, tok, provider, package):
     assert flags == [(id(p), p.requires_grad) for p in model.parameters()]
 
 
-def test_full_head_probe_includes_resident_outputs():
-    from benchmarks.external import _probe_limit
+def _tiny_native_probes(monkeypatch, package):
+    """Check the pinned provider's starting size before running a small CPU forward."""
+    provider = pytest.importorskip(package)
+    find = provider.find_executable_batch_size
 
-    # A probe can fit two FP32 outputs yet the next cast may not fit.
-    lengths = [128] * 16 + [100] * 16
-    peak = 16 * (8*128 + 6*100) * 512
-    assert _probe_limit(lengths, 512, 2, peak, harness=False) == 16
-    assert _probe_limit(lengths, 512, 2, peak-1, harness=False) == 8
-    assert _probe_limit(lengths, 512, 2, 14*128*512*7, harness=True) == 7
+    def check_start(*, starting_batch_size):
+        assert starting_batch_size == (64 if package.startswith("lm_eval.") else 512)
+        return find(starting_batch_size=4)
+
+    monkeypatch.setattr(provider, "find_executable_batch_size", check_start)
+
+
+def test_single_pass_native_batching(prepared, model, tok, monkeypatch):
+    from benchmarks import run
+    from tokenizers import Tokenizer, models
+
+    with torch.no_grad():
+        pytest.importorskip("nanochat.core_eval")
+        _tiny_native_probes(monkeypatch, "lm_eval.models.huggingface")
+        _tiny_native_probes(monkeypatch, "lighteval.models.transformers.transformers_model")
+    monkeypatch.setattr(run, "native_reference", lambda *a, **k: pytest.fail("extra reference pass"))
+    ref, baseline = run.single_pass(ModelAdapter(model, tok), prepared, "nanochat", checkpoint="tiny")
+    assert ref.audit is None and "drift" not in baseline
+    backend = Tokenizer(models.WordLevel({str(i): i for i in range(128)}, unk_token="3"))
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=backend, bos_token="1", eos_token="2")
+    for engine, limit in (("flash", 4), ("harness", "auto:4"), ("lighteval", "auto")):
+        adapter = ModelAdapter(model, tok if engine == "flash" else tokenizer)
+        _, report = run.single_pass(adapter, prepared, engine, checkpoint="tiny", batch_size=limit, reference=ref)
+        assert report["reference_engine"] == "nanochat"
+        assert report["decisions"] == baseline["decisions"]
+        assert report["drift"]["aggregate"]["signed_drift"] == 0
+        if engine != "flash":
+            assert 0 < report["probe_seconds"] < report["seconds"]
+            probes = report["probe"]["history"]
+            if engine == "harness":
+                assert probes[0]["width"] > probes[-1]["width"]
+            else:
+                assert len(probes) == 1 and all(n == 1 for n, _ in report["input_shapes"])
+            assert sum(n for n, _ in report["input_shapes"]) == (6 if engine == "harness" else 8)
+            assert all(p["start"] == report["probe"]["default_start"] for p in probes)
 
 
 @pytest.mark.parametrize("engine,package", [("harness", "lm_eval.models.huggingface"),
@@ -2102,7 +2187,7 @@ def test_native_likelihood_batches(engine, package, model, tok, tmp_path, monkey
     from benchmarks import external, run
 
     with torch.no_grad():
-        pytest.importorskip(package)
+        _tiny_native_probes(monkeypatch, package)
     provider = importlib.import_module("benchmarks.external." + engine)
     # Four rows total respects the laptop limit even for the release B8 configuration.
     art = make_artifact(tmp_path/"four", "full", None, tiny_rows()[::3], TINY_TASKS[::2])
@@ -2126,8 +2211,7 @@ def test_native_likelihood_batches(engine, package, model, tok, tmp_path, monkey
     expected = 2 if engine == "harness" else 4
     assert fixed["counts"]["rows"] == expected and fixed["forwards"] == 1
     assert fixed["batch_shapes"][0][0][:2] == (expected, 2)
-    assert auto["probe_shapes"] and max(n for n,_ in auto["probe_shapes"]) <= 4
-    assert auto["probe"]["start"] == auto["probe"]["selected"] == 4
+    assert auto["probe_shapes"] and auto["probe"]["start"] == auto["probe"]["default_start"]
     assert not single["probe_shapes"] and not fixed["probe_shapes"]
     assert fixed["native_attention"]["calls_including_probes"] == model.config.num_hidden_layers
     from benchmarks.profile import profile

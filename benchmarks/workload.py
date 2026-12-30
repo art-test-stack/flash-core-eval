@@ -87,6 +87,41 @@ def select(dataset, *, seed, panel=None, questions=None, per_task=None, task=Non
         order = selected
     if not order:
         raise ValueError("no eligible questions")
+    return _view(dataset, groups, order)
+
+
+def scorable(dataset, context):
+    """Keep whole questions with intact targets after preparation at model capacity."""
+    lengths = dataset.row_lengths()
+    start, end = dataset.score_start, dataset.score_end
+    if (start < 1).any() or (end < start).any() or (end > lengths).any() or (lengths > context).any():
+        raise ValueError("invalid scoring span or row length")
+    cropped = dataset.cropped.bool()
+    if cropped.any() and (dataset.preparation_max_context != context or (lengths[cropped] != context).any()):
+        raise ValueError("cropped rows must match the model's preparation context")
+    excluded = {dataset.question_ids[i] for i in (start == end).nonzero().flatten().tolist()}
+    if not excluded:
+        return dataset, []
+    groups = defaultdict(list)
+    for i, q in enumerate(dataset.question_ids):
+        if q not in excluded:
+            groups[q].append(i)
+    if {dataset.tasks[rows[0]] for rows in groups.values()} != set(dataset.tasks):
+        raise ValueError("no scorable questions left for a task")
+    return _view(dataset, groups, list(groups)), sorted(excluded)
+
+
+def warmup(dataset):
+    """One complete question per task from the same prepared render."""
+    groups, first = defaultdict(list), {}
+    for i, (q, task) in enumerate(zip(dataset.question_ids, dataset.tasks)):
+        groups[q].append(i)
+        first.setdefault(task, q)
+    if len(first) < len(groups):
+        return _view(dataset, groups, list(first.values()))
+
+
+def _view(dataset, groups, order):
     data = PreparedData(strings=list(dataset.strings))
     for q in order:
         for i in groups[q]:
@@ -103,7 +138,7 @@ def select(dataset, *, seed, panel=None, questions=None, per_task=None, task=Non
     for name in ("preparation_encoding_fingerprint", "preparation_bos_token_id", "preparation_max_context",
                  "manifest_fingerprint", "manifest_content_sha256"):
         setattr(view, name, getattr(dataset, name))
-    counts = Counter(eligible[q] for q in order)
+    counts = Counter(dataset.tasks[groups[q][0]] for q in order)
     view.task_table = [dict(t, n_selected=counts[t["task"]]) for t in dataset.task_table if counts[t["task"]]]
     view.config = "nested-" + sha256(json.dumps(order).encode()).hexdigest()
     return view

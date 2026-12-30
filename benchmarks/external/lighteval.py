@@ -6,6 +6,8 @@ from tempfile import TemporaryDirectory
 
 import torch
 
+from benchmarks.external import timed_probe
+
 SOURCE = ("lighteval.models.transformers.transformers_model", "171e810b1b4ee811b5f96c754c2dc1096af8920ce42bc6216a030f73b0d034ff")
 REVISION = "b97a6533bec22c4184b88526366fdf5d73d502c9"
 OMIT_LAST = False
@@ -52,13 +54,14 @@ def bind(adapter, context, max_rows, requests, observe, probe, softmax_dtype):
             nonlocal probing
             if override_bs is not None:
                 return super()._get_batch_size(max_input_length, override_bs, starting_batch_size)
-            probe["default_start"] = starting_batch_size
-            probe["start"] = min(starting_batch_size, probe["bound"])
+            probe["default_start"] = probe["start"] = starting_batch_size
             probing = True
             try:
                 tracing = torch.autograd._profiler_enabled()
-                with torch.profiler.record_function("lighteval.probe") if tracing else idle:
-                    probe["selected"] = super()._get_batch_size(max_input_length, None, probe["start"])
+                with timed_probe(probe, adapter.device, max_input_length), (
+                    torch.profiler.record_function("lighteval.probe") if tracing else idle
+                ):
+                    probe["selected"] = super()._get_batch_size(max_input_length, None, starting_batch_size)
                 return probe["selected"]
             finally:
                 probing = False

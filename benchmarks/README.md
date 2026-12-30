@@ -36,6 +36,63 @@ python -m benchmarks.run --model Nanbeige/Nanbeige4-3B-Base --questions 128
 
 These commands load stock CORE and default to the pinned Nanbeige model. The public run reports fresh and prepared timings, with cached input preparation outside the timers. It skips the separate cold and warm disk experiments.
 
+### Single-pass comparison on a live checkpoint
+
+Run this from the benchmark checkout with the candidate wheel installed.
+Initialize the pretrained model and tokenizer once. Bind a Hugging Face model
+with `ModelAdapter(model, tokenizer)` or use `nanochat(model, tokenizer)` or
+`torchtitan(model, tokenizer)` from `flash_core_eval.integrations`.
+Use the same precision context for all four calls. Set `checkpoint_id` to
+the verified weights digest. The runner compares this identifier and the
+prepared record digest before dispatching each evaluator.
+
+```python
+import json
+from pathlib import Path
+from flash_core_eval import load_prepared
+from flash_core_eval.data import CORE_TASKS, stock_artifact
+from benchmarks.run import single_pass
+
+root, config = stock_artifact(CORE_TASKS, 500)
+data = load_prepared(root, config, tokenizer=adapter.tokenizer, strict=True,
+                     max_context=adapter.capabilities.max_context)
+with Path("cap500.jsonl").open("x", buffering=1) as output:
+    reference, row = single_pass(adapter, data, "nanochat", checkpoint=checkpoint_id)
+    print(json.dumps(row, allow_nan=False), file=output)
+    limits = dict(flash=128, harness="auto:4", lighteval="auto")
+    for engine, limit in limits.items():
+        _, row = single_pass(adapter, data, engine, checkpoint=checkpoint_id,
+                             batch_size=limit, reference=reference)
+        print(json.dumps(row, allow_nan=False), file=output)
+```
+
+Each call warms up on one complete question per task, then times the prepared
+workload once. Flash uses public automatic dispatch and device-resident inputs.
+Grouped nanochat supplies the reference. For an independent full-forward
+reference, run `"native"` first and include `"nanochat"` among the competitors.
+Harness resizes over length-sorted requests with `auto:N`. LightEval probes
+once with `auto` and applies its own rounding. Both accept fixed limits.
+The benchmark preserves native probe sizes and propagates scoring failures.
+Warmup and measurement receive the same batch setting.
+Use `seconds` for the comparison, including native probes. The diagnostic
+`seconds_without_probes` subtracts their synchronized duration. Inspect
+`probe.history` for sizing decisions and `input_shapes` for actual scored batches.
+Save each model separately and keep the reference paired with its checkpoint.
+The reports include centered score differences as fractions, decisions and
+available greedy tokens. Harness and LightEval return LM match flags only.
+This protocol measures drift without the repeated timings or separate
+numerical qualification described above.
+
+If removing the common token prefix leaves one multiple-choice answer
+empty and another nonempty, preparation scores all answers in full.
+Single-pass comparisons exclude a question only if an option still has
+an empty scoring span. Left crops at the model's context limit are retained
+when the target and its first predictor survive. All engines use the same
+prepared tokens. Reports identify the source and effective workloads,
+`excluded_question_ids` and retained `cropped_rows` as question/option pairs.
+Report a filtered panel as a subset score. Missing tasks, invalid spans
+and additional crops or skips fail the comparison.
+
 ### Controlled local studies
 
 Use an already staged HF Llama checkpoint and a local rendered artifact.
@@ -134,7 +191,7 @@ increase the independent question count.
 | `both` or omitted | Time a fresh call followed immediately by a second evaluation of that same plan. Each iteration starts a new pair. Only paired records report `paired_speedup`, the median of fresh seconds divided by corresponding reused seconds. |
 
 Native probing, sorting, collation and transfers stay in whichever provider
-call performs them. Automatic probe bounds and selections are disclosed.
+call performs them. Reports include probe starting sizes and selections.
 The CLI reports empty-cache and warm-cache load-to-result separately for
 cells including fresh evaluation. Those timers also include dataset loading,
 any tokenization and cache construction needed, and nested selection.

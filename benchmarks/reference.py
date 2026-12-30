@@ -1,4 +1,4 @@
-"""Independent native HF Llama reference over already prepared CORE rows."""
+"""Independent full-vocabulary reference over already prepared CORE rows."""
 
 from types import SimpleNamespace
 
@@ -7,6 +7,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from flash_core_eval.data import get_pad_token_id
+from flash_core_eval.model import HFBackend
 from flash_core_eval.results import EvaluatorError, TaskAggregate
 from benchmarks.metrics import Evidence, QuestionAudit
 from flash_core_eval.layout import MAX_LOGICAL_CONTEXT, MAX_ROWS_PER_FORWARD
@@ -121,6 +122,21 @@ def diagnostic_scores(logits, targets, adapter, group, *, greedy=False):
     return lse.logsumexp(0) - owned.sum(0), ids if greedy else None
 
 
+def native_logits(adapter, ids):
+    """Run the original tensor-returning decoder, including its vocabulary head."""
+    model = adapter.model
+    if adapter.capabilities.attn_layout == "THD" and hasattr(model, "_get_attention_metadata"):
+        # TorchTitan uses flattened tokens. Restart positions and attention at each row.
+        positions = torch.arange(ids.size(1), device=ids.device).repeat(ids.size(0))
+        metadata = model._get_attention_metadata(positions)
+        logits = model(ids.flatten(), positions=positions, attention_metadata=metadata).unflatten(0, ids.shape)
+    else:
+        logits = model(ids)
+    if not isinstance(logits, torch.Tensor) or logits.shape != (*ids.shape, adapter.vocab_size):
+        raise EvaluatorError("unexpected native logits shape")
+    return logits
+
+
 def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=False, tp_group=None):
     """Use native full forwards and CE, retaining vocabulary logits for one batch.
 
@@ -130,8 +146,7 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
     model, device = adapter.model, adapter.device
     from benchmarks.gptlab import GPTLabBackend
     gptlab = isinstance(adapter.backend, GPTLabBackend)
-    if not gptlab and getattr(model.config, "model_type", None) != "llama":
-        raise EvaluatorError("native benchmark reference requires HF Llama or GPT-Lab")
+    hf = isinstance(adapter.backend, HFBackend)
     if min(max_rows, max_context) < 1 or (device.type != "cuda" and (max_rows > MAX_ROWS_PER_FORWARD or max_context > MAX_LOGICAL_CONTEXT)):
         raise EvaluatorError("native reference row/context budget exceeds supported bounds")
     context = min(max_context, int(adapter.capabilities.max_context))
@@ -174,13 +189,14 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
             lm_correct = True
             for bi, batch in enumerate(batches, start_batch):
                 ids = batch.input_ids.to(device=device, dtype=torch.long)
-                mask = batch.attention_mask.to(device)
-                positions = batch.positions.to(device=device, dtype=torch.long)
-                output = (model(ids, labels=ids) if gptlab else
-                          model(input_ids=ids, attention_mask=mask, position_ids=positions,
-                                use_cache=False, return_dict=True))
-                logits = output.logits[..., :adapter.vocab_size]
-                del output
+                if hf:
+                    logits = model(input_ids=ids, attention_mask=batch.attention_mask.to(device),
+                                   position_ids=batch.positions.to(device), use_cache=False, return_dict=True).logits
+                elif gptlab:
+                    logits = model(ids, labels=ids).logits
+                else:
+                    logits = native_logits(adapter, ids)
+                logits = logits[..., :adapter.vocab_size]
                 for r, meta in enumerate(batch.row_meta):
                     start, end = meta.score_start, meta.score_end
                     prediction_logits = logits[r, start - 1:end - 1].float()
