@@ -174,6 +174,29 @@ from flash_core_eval import FlashCoreEval
 evaluator = FlashCoreEval(gptlab_adapter(model, tokenizer), max_per_task=128, batch_size=96)
 ```
 
+## TorchTitan
+
+With TorchTitan 0.5.0 installed, pass the live eager decoder and its tokenizer.
+This optional binding targets dense Llama 3 and Qwen 3 on one device.
+
+```python
+from flash_core_eval import FlashCoreEval
+from flash_core_eval.integrations import torchtitan
+
+evaluator = FlashCoreEval(torchtitan(model, tokenizer), batch_size=128)
+evaluator.prepare_eval()
+
+# Between training steps
+evaluator.evaluate().print_summary()
+```
+
+Use the unsharded decoder with full causal FlexAttention or varlen attention and
+the standard linear output head. Keep the training compilation separate.
+The decoder applies its own rotary embeddings, Q/K normalization and final norm.
+Packed evaluation temporarily replaces the inner attention calls. Native varlen
+requires CUDA. The tokenizer must declare a BOS ID. If the TorchTitan tokenizer
+has none, pass a compatible tokenizer with the checkpoint's intended BOS.
+
 ## Custom PyTorch models
 
 The path-based `ModelAdapter` API is experimental. Confirm that your model meets the attention, position and output requirements below before using it in a training loop.

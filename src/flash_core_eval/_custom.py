@@ -90,7 +90,7 @@ class CustomBackend:
         self.output, = _targets(model, self.lm_head)
         head = self.output_head()
         if self.project is None:
-            if type(head) is not nn.Linear or getattr(cfg, "logits_softcap", None) is not None:
+            if not self._is_linear(head) or getattr(cfg, "logits_softcap", None) is not None:
                 raise UnsupportedModelError("custom paths require an unmodified linear output or project")
         elif not callable(self.project) or not isinstance(head, nn.Module):
             raise UnsupportedModelError("project requires a callable and a head module")
@@ -134,8 +134,11 @@ class CustomBackend:
     def output_head(self):
         return getattr(*self.output)
 
+    def _is_linear(self, head):
+        return type(head) is nn.Linear
+
     def supports_linear_projection(self, model):
-        return self.project is None and type(self.output_head()) is nn.Linear
+        return self.project is None and self._is_linear(self.output_head())
 
     def capabilities(self, model):
         head = self.output_head()
@@ -193,11 +196,17 @@ class CustomBackend:
                     hidden = capture.args[0]
                 else:
                     raise UnsupportedModelError("forward did not call the output head")
+        return self._check_hidden(input_ids, hidden)
+
+    def _check_hidden(self, input_ids, hidden):
         if getattr(self, "calls", None) is not None and self.calls != [1] * len(self.layers):
             raise UnsupportedModelError("custom attention must call each selected kernel exactly once")
         if not isinstance(hidden, torch.Tensor) or hidden.shape != (*input_ids.shape, self.output_head().weight.shape[1]):
             raise UnsupportedModelError("expected final hidden states shaped (batch, sequence, width)")
         return hidden
+
+    def _attention_kernel(self, sdpa, flash):
+        return flash if self.attn_layout == "BTHD" else sdpa
 
     def install_attention(self, model, op, segments, positions):
         calls = [0] * len(self.layers)
@@ -250,9 +259,10 @@ class CustomBackend:
             return run(index, q, k, v, softmax_scale, dropout_p, causal,
                        None if left is None else left + 1, softcap or None)
 
+        kernel = self._attention_kernel(sdpa, flash)
         with ExitStack() as stack:
             for index, (obj, name) in enumerate(self.layers):
-                _replace(stack, obj, name, partial(flash if layout == "BTHD" else sdpa, index))
+                _replace(stack, obj, name, partial(kernel, index))
             self.calls = calls
             return stack.pop_all()
 
