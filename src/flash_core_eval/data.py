@@ -445,7 +445,7 @@ def _prepared_fingerprint(manifest, config, identity, max_context,
     src = manifest.get("source") or {}
     payload = {
         "format": format_id,
-        "preparation_version": 2,
+        "preparation_version": 3,
         "dataset": {
             "content_sha256": manifest.get("content_sha256"),
             "fingerprint": manifest.get("fingerprint"),
@@ -618,7 +618,7 @@ def prepare_rows(
     *,
     max_context: int = DEFAULT_MAX_CONTEXT,
 ) -> PreparedData:
-    """Tokenize rendered C1 rows exactly as stock and build flat records.
+    """Build flat records with stock spans except for strict-prefix MC answers.
 
     mc/schema -> one row per option (original answer order); lm -> one row
     with span ``[len(without), len(with))``.  Rows are cropped to
@@ -654,6 +654,10 @@ def prepare_rows(
             toks = _encode_batch(tokenizer, list(row.choices), bos, encoding=encoding)
             if kind == "mc":
                 cp = _common_prefix_len(toks)
+                if cp == min(map(len, toks)) < max(map(len, toks)):
+                    # Score every answer in full. A token can straddle the prompt boundary.
+                    prompt, = _encode_batch(tokenizer, [row.prompt], bos, encoding=encoding)
+                    cp = _common_prefix_len([prompt, *toks])
                 spans = [(cp, len(t)) for t in toks]
             else:
                 sf = _common_suffix_len(toks)
