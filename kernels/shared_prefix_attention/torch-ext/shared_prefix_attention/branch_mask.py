@@ -513,8 +513,8 @@ def _validate_fa4_inputs(q, k, v, scale, softcap, window):
             f"FA4 CuTe supports bf16/fp16 Q/K/V (fp8 only on SM100); got {q.dtype}. "
             "Use the L1 Torch oracle (flash_core_eval.attention.shared_prefix_attn) for other dtypes."
         )
-    if D % 8 != 0 or D > 256:
-        raise ValueError(f"FA4 requires head_dim a multiple of 8 and <= 256, got D={D}")
+    if D * q.element_size() % 16:
+        raise ValueError(f"FA4 requires a 16-byte aligned head_dim, got D={D}")
     return T, D, scale, softcap
 
 
