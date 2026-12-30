@@ -1,10 +1,17 @@
 """Conservative preparation-time packing limits, independent of task identity."""
-from collections import defaultdict
 from math import isqrt
 
 import torch
 
-from .layout import MAX_LOGICAL_CONTEXT, MAX_ROWS_PER_FORWARD, _can_collapse, _crop_row, _packed_cost
+from .layout import MAX_LOGICAL_CONTEXT, MAX_ROWS_PER_FORWARD, _by_question, _can_collapse, _crop_row, _packed_cost
+
+
+def _question_kind(rows, ctx=None):
+    if rows[0].kind == "lm":
+        return "lm"
+    if ctx is not None:
+        rows = [_crop_row(r, ctx) for r in rows]
+    return "prompt" if _can_collapse(rows) else "conditional"
 
 
 def _device_budget(adapter, cfg, scoring, native_width, events, width, intermediate, heads, kv_heads, dim,
@@ -49,21 +56,16 @@ def _local_limits(adapter, cfg, scoring, rows, ctx, available_bytes):
     dim = geometry.head_dim or (width + heads - 1) // heads
     if cfg.device_mesh.tp_size > 1:
         heads, kv_heads, intermediate = adapter._local_geometry(heads, kv_heads, dim, intermediate)
-    groups = defaultdict(list)
-    for row in rows:
-        groups[row.question_id].append(_crop_row(row, ctx))
     limits = {} if isinstance(cfg.batch_size, dict) else None
-    expanded = cfg.max_rows
-    if adapter.device.type != "cuda":
-        expanded = min(expanded or MAX_ROWS_PER_FORWARD, MAX_ROWS_PER_FORWARD)
+    expanded = cfg.expanded_limit
     required = native_width = events = 0
-    for qid, members in groups.items():
+    for qid, members in _by_question(_crop_row(row, ctx) for row in rows).items():
         events += sum(r.score_end - r.score_start for r in members)
-        collapse = _can_collapse(members)
-        routed = cfg.routing == "by_question_type" and (members[0].kind == "lm" or collapse)
-        if collapse and (cfg.strategy == "combined" or routed) and (not expanded or len(members) <= expanded):
+        kind = _question_kind(members)
+        routed = cfg.routing == "by_question_type" and kind != "conditional"
+        if kind == "prompt" and (cfg.strategy == "combined" or routed) and (not expanded or len(members) <= expanded):
             longest = members[0].score_start
-        elif cfg.strategy.startswith("packed") and not routed:
+        elif cfg.packed and not routed:
             omit = cfg.strategy == "packed-multi" and cfg.omit_suffix
             _, physical, _, longest = _packed_cost(members, cfg.share_prefix, omit)
             if cfg.strategy == "packed-multi" and cfg.share_prefix:
@@ -100,6 +102,6 @@ def batch_limits(adapter, cfg, scoring, rows, ctx, *, available_bytes=None):
     if capacity < required:
         raise ValueError(f"estimated free workspace fits {capacity} positions, need at least {required}")
     tokens = min(capacity, cfg.max_batch_tokens or capacity)
-    if cfg.strategy == "packed" or (cfg.strategy == "packed-multi" and adapter.device.type != "cuda"):
+    if cfg.pack_within_context:
         tokens = min(tokens, ctx)
     return (max(limits.values()) if limits else cfg.batch_size), limits, tokens

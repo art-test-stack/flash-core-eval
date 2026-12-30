@@ -312,6 +312,13 @@ def _plan_length_aware(rows, **kwargs):
     return plan_ordinary(sorted(rows, key=lambda row: maxima[row.question_id]), **kwargs)
 
 
+def _by_question(rows):
+    groups = {}
+    for row in rows:
+        groups.setdefault(row.question_id, []).append(row)
+    return groups
+
+
 def _can_collapse(rows):
     first = rows[0]
     prefix = first.token_ids[:first.score_start]
@@ -323,11 +330,8 @@ def _can_collapse(rows):
 def _plan_prompt_only(rows, *, max_rows, max_context, max_tokens=1024, pad_token_id=0,
                       max_physical_tokens=None, expanded_limit=None, _input_limits=None):
     """Collapse eligible choices and pool their predictors with other causal rows."""
-    groups = {}
-    for row in rows:
-        groups.setdefault(row.question_id, []).append(row)
     inputs, prompts, originals = [], {}, {}
-    for qid, members in groups.items():
+    for qid, members in _by_question(rows).items():
         clipped = [_crop_row(r, max_context) for r in members]
         if not _can_collapse(clipped) or (expanded_limit and len(members) > expanded_limit):
             originals.update(((qid, r.option), r) for r in clipped)
