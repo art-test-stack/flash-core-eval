@@ -603,6 +603,20 @@ def test_flat_collation_matches_layout(artifact, tok, tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_mc_full_answers_only_for_an_empty_suffix():
+    class JoinedSpace(TinyTokenizer):
+        def __call__(self, texts, prepend=None):
+            # The trailing space of the prompt merges with the first answer token.
+            return super().__call__([s.replace(" A", "@") for s in texts], prepend=prepend)
+
+    rows = tiny_rows()[:2]
+    rows[0]["choices"] = ["Q0? ABC", "Q0? AB"]
+    rows[1]["choices"] = ["Q1? AB", "Q1? AC"]
+    data = D.prepare_rows([D.RenderedRow(**r) for r in rows], JoinedSpace())
+    targets = [list(r.token_ids[r.score_start:r.score_end]) for r in D.PreparedDataset(data).rows()]
+    assert targets == [tok_ids(s)[1:] for s in ("@BC", "@B", "B", "C")]
+
+
 def test_crop_and_unscorable(tmp_path):
     long_stem = "L" + "q" * 40 + "? "
     rows = [
