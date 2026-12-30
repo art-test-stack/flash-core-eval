@@ -486,7 +486,7 @@ def _plan_scores(batch, event_pairs, row_slice, planned_rows, scoring, limit, st
     if lm_parts:
         lm_map = tuple(t.to(storage) for t in torch.unique(lm_pairs[:, 0], return_inverse=True))
         lm_pairs = lm_pairs.to(storage)
-    # Mixed batches buffer only normalized states followed by greedy states.
+    # In mixed batches, project exact and greedy states together, in that order.
     full_states = None
     if has_rank:
         full = [step.states for step in passes if step.mode == "exact"]
@@ -746,43 +746,19 @@ class _Scoring(NamedTuple):
 class _BatchScorer:
     """Reduce selected states to option means and greedy token matches."""
 
-    def __init__(self, head, backend, *, limit, accumulate, return_details):
+    def __init__(self, head, backend, *, limit, return_details):
         self.head = head
         self.backend = backend
         self.device = head.weight.device
         self.limit = limit
-        self.accumulate = accumulate and backend.name == "torch"
         self.means = []
         self.matches = []
         self.tokens = [] if return_details else None
         self.valid = []
-        self.pending = []
-        self.pending_states = 0
 
     def update(self, hidden, unique, plan):
         selected = hidden.reshape(-1, hidden.shape[-1])[unique.to(self.device)]
-        if (not self.accumulate or len(selected) > self.limit
-                or (plan.full_states is not None and not len(plan.full_states))):
-            self.flush_head()
-            self.score_batch(selected, plan)
-            return
-        if self.pending_states + len(selected) > self.limit:
-            self.flush_head()
-        states = selected if plan.full_states is None else selected[plan.full_states.to(self.device)]
-        self.pending.append((selected, plan, states))
-        self.pending_states += len(selected)
-
-    def flush_head(self):
-        if not self.pending:
-            return
-        logits = self.head.project(torch.cat([states for _, _, states in self.pending]))
-        begin = 0
-        for selected, plan, states in self.pending:
-            end = begin + len(states)
-            self.score_batch(selected, plan, logits[begin:end])
-            begin = end
-        self.pending.clear()
-        self.pending_states = 0
+        self.score_batch(selected, plan)
 
     def _greedy(self, hidden, plan, projected):
         states, inverse = (t.to(self.device) for t in plan.lm_map)
@@ -823,8 +799,12 @@ class _BatchScorer:
             self.tokens.append(tokens)
         return projected
 
-    def score_batch(self, hidden, plan, projected=None):
+    def score_batch(self, hidden, plan):
+        projected = None
         if plan.lm_pairs is not None:
+            if (plan.full_states is not None and len(plan.full_states) <= self.limit
+                    and self.backend.name == "torch"):
+                projected = self.head.project(hidden[plan.full_states.to(self.device)])
             projected = self._greedy(hidden, plan, projected)
         for step in plan.passes:
             states, logits = hidden, projected if step.mode == "exact" else None
