@@ -38,10 +38,7 @@ from typing import NamedTuple, Optional
 import torch
 
 from .branch_mask import (
-    DAO_FLASH_ATTENTION_PIN,
-    FA4_HUB_REV,
     FA4_VERSION,
-    KERNELS_COMMUNITY_PIN,
     BranchMaskMetadata,
     _visibility_chunk,
     build_metadata,
@@ -50,10 +47,7 @@ from .branch_mask import (
 )
 
 __all__ = [
-    "KERNELS_COMMUNITY_PIN",
-    "DAO_FLASH_ATTENTION_PIN",
     "FA4_VERSION",
-    "FA4_HUB_REV",
     "BlockSparseTensorsTorchView",
     "SparseTileMetadata",
     "sm90_fwd_tile_size",

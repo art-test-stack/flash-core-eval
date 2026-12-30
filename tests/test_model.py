@@ -1106,8 +1106,7 @@ def test_fa4_backends_select_glue_and_wire_the_c5_op(monkeypatch):
     fake_branch = types.SimpleNamespace(
         fa4_available=lambda: True,
         build_metadata=fake_build_metadata,
-        KERNELS_COMMUNITY_PIN="k", DAO_FLASH_ATTENTION_PIN="d",
-        FA4_VERSION="v", FA4_HUB_REV="r",
+        FA4_VERSION="v",
         shared_prefix_attn_fa4=make_entry("fa4-mask"),
     )
     fake_sparse = types.SimpleNamespace(

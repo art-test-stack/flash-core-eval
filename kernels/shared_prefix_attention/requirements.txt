@@ -5,7 +5,7 @@ kernels-data==0.14.0
 apache-tvm-ffi==0.1.16
 cuda-python==12.9.11
 einops==0.8.2
-flash-attn-4==4.0.0b30
+flash-attn-4==4.0.0b45
 nvidia-cutlass-dsl==4.6.2
 nvidia-cutlass-dsl-libs-base==4.6.2
 nvidia-cutlass-dsl-libs-core==4.6.2

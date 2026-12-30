@@ -43,7 +43,7 @@ bench = [
     "transformers>=4.51",
 ]
 hopper = [
-    "flash-attn-4==4.0.0b30",
+    "flash-attn-4==4.0.0b45",
     "nvidia-cutlass-dsl==4.6.2",
     "quack-kernels==0.6.4",
 ]
