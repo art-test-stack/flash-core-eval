@@ -492,12 +492,24 @@ def _fa4_resolve_on_artifact(pkg, entry_name: str):
     return entry, entry_path, helpers
 
 
-def _fa4_varlen_func():
+def _fa4_varlen_interface():
     try:
         branch_mask, _ = _import_fa4_glue()
-        return branch_mask._fa4_interface().flash_attn_varlen_func
+        return branch_mask._fa4_interface()
     except (ImportError, OSError, RuntimeError, AttributeError) as exc:
         raise UnsupportedBackendError(f"cannot load FA4 varlen: {exc}") from exc
+
+
+def _check_fa4_head_dim(dim, capability):
+    """Check before binding so all ranks can fall back together."""
+    if dim is None:
+        raise UnsupportedBackendError("unknown FA4 head dimension")
+    interface = _fa4_varlen_interface()
+    try:
+        # Match the 16-byte alignment used by the BF16 varlen forward.
+        interface._validate_head_dims(dim, dim, capability, alignment=16 // torch.bfloat16.itemsize)
+    except AssertionError as exc:
+        raise UnsupportedBackendError(str(exc)) from exc
 
 
 class FA4AttentionBackend:
@@ -572,7 +584,7 @@ class FA4AttentionBackend:
         if self._native_varlen and dtype is not None and dtype != torch.bfloat16:
             raise UnsupportedBackendError("native FA4 varlen requires BF16")
         if self._native_varlen:
-            _fa4_varlen_func()
+            _fa4_varlen_interface()
         self._entry, self.impl, self._helpers = self._load_module()
         if self._native_varlen and not getattr(self._helpers.get("bind_shared_prefix_attn"), "native_varlen", False):
             raise UnsupportedBackendError("selected FA4 package lacks native varlen support")
@@ -750,7 +762,7 @@ class _HopperAttention:
                 raise UnsupportedBackendError("unrecognized FA3 stable ABI artifact")
             self.forward = package.flash_attn_varlen_func
         elif name == "fa4-varlen":
-            self.forward = _fa4_varlen_func()
+            self.forward = _fa4_varlen_interface().flash_attn_varlen_func
 
     def bind(self, batch, adapter, schedule):
         device = adapter.device

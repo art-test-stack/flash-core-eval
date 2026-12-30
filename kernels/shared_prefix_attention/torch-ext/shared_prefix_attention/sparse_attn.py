@@ -225,7 +225,7 @@ def shared_prefix_attn_varlen_func(q, k, v, cu_seqlens, *, segments, positions,
     """Sparse causal attention on contiguous [T_total,H,D] in input order.
 
     Host int32 offsets delimit independent sequences. The default is flattened.
-    Native varlen requires one contiguous tree per sequence on SM90, BF16, D=128. A finite (left, 0)
+    Native varlen requires one contiguous tree per sequence on SM90 with BF16. A finite (left, 0)
     window includes the key at logical distance left.
     """
     if any(not isinstance(x, torch.Tensor) or x.ndim != 3 or not x.is_contiguous()

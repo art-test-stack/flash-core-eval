@@ -39,6 +39,7 @@ from .attention import (
     ATTENTION_BACKENDS, HOPPER_BACKENDS,
     FA4_VARLEN_BACKENDS,
     UnsupportedBackendError,
+    _check_fa4_head_dim,
     get_attention_backend,
 )
 from .data import PreparedDataset
@@ -1012,12 +1013,12 @@ def _automatic_attention(monitor):
         return {"attention_backend": "metal"}
     if device.type != "cuda":
         return {}
-    if torch.cuda.get_device_capability(device) != (9, 0):
+    capability = torch.cuda.get_device_capability(device)
+    if capability != (9, 0):
         if monitor.config.device_mesh.distributed:
             raise UnsupportedBackendError("FA4 requires SM90 on every rank")
         return {}
-    if monitor.adapter.geometry().head_dim != 128:
-        raise UnsupportedBackendError("native FA4 varlen requires head dimension 128")
+    _check_fa4_head_dim(monitor.adapter.geometry().head_dim, capability[0])
     return {"attention_backend": "fa4-varlen-sparse", "routing": "adaptive"}
 
 

@@ -1334,15 +1334,20 @@ def test_native_root_varlen_binding(captured_fa4_call, monkeypatch, sparse, hkv)
         calls.append((q, k, v, kw))
         return q, None
 
+    def select_tile(dim, dim_v, is_causal, is_local, sparse_block_size_q):
+        assert dim == dim_v and not is_causal and not is_local and sparse_block_size_q is None
+        return dim, dim // 2, True, True
+
     monkeypatch.setattr(native, "_provider", lambda device: dispatch)
-    monkeypatch.setattr(native, "schedule", lambda md, offsets, window, device:
-                        SimpleNamespace(**native.sparse_fields(md, offsets, window)))
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.config", SimpleNamespace(select_sm90_tile=select_tile))
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.block_sparsity",
+                        SimpleNamespace(BlockSparseTensorsTorch=SimpleNamespace))
     monkeypatch.setattr(attention, "_fa4_device_gate", lambda device: None)
-    monkeypatch.setattr(attention, "_fa4_varlen_func", lambda: dispatch)
+    monkeypatch.setattr(attention, "_fa4_varlen_interface", lambda: SimpleNamespace(flash_attn_varlen_func=dispatch))
     monkeypatch.setattr(bm_module, "fa4_available", lambda: True)
     monkeypatch.delenv("CORE_EVAL_LOCAL_KERNELS", raising=False)
     seg, pos = _two_root_layout()
-    qkv = _bf16_qkv(len(pos), 2, hkv, 128)
+    qkv = _bf16_qkv(len(pos), 2, hkv, 16)
     name = "fa4-varlen-sparse" if sparse else "fa4-varlen-mask"
     backend = attention.get_attention_backend(name, device="cpu", dtype=torch.bfloat16)
     op = backend.op_for_batch(segments=seg, positions=pos, n_rows=1, row_width=len(pos))
@@ -1366,26 +1371,35 @@ def test_native_root_varlen_binding(captured_fa4_call, monkeypatch, sparse, hkv)
     package.shared_prefix_attn_varlen_func(*qkv, cu, segments=seg, positions=pos,
                                           native_varlen=True, window_size=(2, 0))
     assert len(calls) == 4 and calls[-1][3]["aux_scalars"] == (3,)
-    assert calls[-1][3]["block_sparse_tensors"] is not None
+    assert calls[-1][3]["block_sparse_tensors"].block_size == (16, 8)
     with pytest.raises(ValueError, match="one complete tree"):
         package.shared_prefix_attn_varlen_func(*qkv, cu[::2].contiguous(), segments=seg,
                                               positions=pos, native_varlen=True)
     with pytest.raises(ValueError, match="contiguous BF16"):
         op(*(t.half() for t in qkv), segments=seg, positions=pos, scale=.25)
     assert len(calls) == 4
+    if sparse:
+        op(*_bf16_qkv(len(pos), 2, hkv, 32), segments=seg, positions=pos, scale=.25, window=3)
+        assert calls[-1][3]["block_sparse_tensors"].block_size == (32, 16)
 
 
 def test_native_root_varlen_unpacked_block_rows_and_boundaries():
     native = package.root_varlen
     seg = torch.tensor([[0, 129, 0, -1], [129, 132, 0, -1]])
     pos = torch.cat((torch.arange(129), torch.arange(3)))
-    fields = native.sparse_fields(build_metadata(seg, pos), [0, 129, 132], None)
+    md = build_metadata(seg, pos)
+    fields = native.sparse_fields(md, [0, 129, 132], None, (128, 128))
     assert fields["cu_total_m_blocks"].tolist() == [0, 2, 3]
     assert fields["cu_block_idx_offsets"].tolist() == [0, 4, 5]
     assert fields["mask_block_cnt"].tolist() == [[1, 0, 1]]
     assert fields["full_block_cnt"].tolist() == [[0, 2, 0]]
     assert fields["full_block_idx"].tolist() == [[0, 0, 0, 1, 0]]
     assert fields["mask_block_idx"][0, 4] == 0
+    fields = native.sparse_fields(md, [0, 129, 132], None, (128, 64))
+    assert fields["cu_total_m_blocks"].tolist() == [0, 2, 3]
+    assert fields["cu_block_idx_offsets"].tolist() == [0, 6, 7]
+    assert fields["full_block_idx"].tolist() == [[0, 0, 0, 0, 1, 2, 0]]
+    assert fields["mask_block_cnt"].tolist() == [[2, 0, 1]]
     with pytest.raises(ValueError, match="interleaved"):
         package.bind_shared_prefix_attn([[0, 1, 0, -1], [1, 2, 0, -1], [2, 3, 1, 0]],
                                         [0, 0, 1], device="cpu", native_varlen=True)
