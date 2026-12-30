@@ -1,4 +1,4 @@
-"""A1 tests for the C4 model adapter (src/flash_core_eval/model.py + benchmarks/gptlab.py).
+"""A1 tests for the C4 model adapter (src/flash_core_eval/model.py + tests/gptlab.py).
 
 Real tiny causal transformers within laptop limits (<=2 layers, d_model/depth
 <= 32, <=2 query heads, context <= 258, <=4 rows per forward), on CPU:
@@ -140,7 +140,7 @@ def make_gptlab_model(**overrides):
 
 def make_gptlab_adapter(**overrides):
     model, tok = make_gptlab_model(**overrides)
-    import benchmarks.gptlab as gptlab_glue
+    import gptlab as gptlab_glue
     return gptlab_glue.gptlab_adapter(model, tok), model
 
 
@@ -969,7 +969,7 @@ def test_metal_override_restored_on_exception_hf_mps_if_available(monkeypatch):
     assert model.training is True                                 # train state restored
 
 
-# FA4 dispatch stubs prove wiring only; GPU qualification follows benchmarks/README.md.
+# FA4 dispatch stubs prove wiring only.
 
 import types  # noqa: E402  (scoped to the FA4 dispatch tests below)
 
@@ -1209,44 +1209,3 @@ def test_hf_native_eager_bypass_rejected_and_restored():
     assert dict(model.model._forward_hooks) == hooks
     assert model.config._attn_implementation == "eager"
     assert torch.equal(adapter.forward_hidden(ids).hidden, native)
-
-
-@pytest.mark.parametrize("fault", [None, "membership", "prefix", "width"])
-def test_native_reference_reconstructs_packed_semantics(fault):
-    from types import SimpleNamespace
-    from benchmarks.reference import _matched_batches
-    from flash_core_eval.evaluator import EvaluatorError
-    from flash_core_eval.layout import Row
-
-    rows = [Row("q", 0, "mc", [1, 2, 3, 4], 2, 4),
-            Row("q", 1, "mc", [1, 2, 5], 2, 3),
-            Row("r", 0, "lm", [6, 7], 1, 2)]
-    shape = dict(rows=[("q", 0), ("q", 1), ("r", 0)], width=7,
-                 segments=[[0, 2, 0], [2, 4, 2], [4, 5, 2], [5, 7, 0]],
-                 row_segments=[1, 2, 3])
-    if fault == "membership":
-        shape["rows"][2] = ("q", 0)
-    elif fault == "prefix":
-        shape["segments"][2][2] = 1
-    elif fault == "width":
-        shape["width"] = 8
-    batches = _matched_batches(SimpleNamespace(rows=lambda: rows), [shape], True, 8, 4, 0)
-    if fault:
-        with pytest.raises(EvaluatorError):
-            list(batches)
-    else:
-        batch, = batches
-        assert batch.input_ids.tolist() == [1, 2, 3, 4, 5, 6, 7]
-        assert batch.positions.tolist() == [0, 1, 2, 3, 2, 0, 1]
-        assert [(row.score_start, row.score_end) for row in batch.row_meta] == [(2, 4), (2, 3), (1, 2)]
-
-
-@pytest.mark.parametrize("start, expected", [(2, (1, 1)), (3, (1, 3))])
-def test_native_reference_crop_requires_first_predictor(start, expected):
-    from benchmarks.reference import _reference_rows
-    from flash_core_eval.layout import Row
-
-    row = Row("q", 0, "lm", [1, 2, 3, 4, 5], start, 5)
-    cropped, = _reference_rows([row], 3)
-    assert cropped.token_ids == (3, 4, 5)
-    assert (cropped.score_start, cropped.score_end) == expected

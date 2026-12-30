@@ -481,31 +481,11 @@ def test_tiled_target_index_preserves_all_events():
         assert stored[order, 0].tolist() == [0, 0, 1, 2, 2]
 
 
-def test_replay_candidates_cancellation_and_prefix_merge():
-    from benchmarks.research.projection import replay, equal_length_margins
-    from benchmarks.research.prefix import merge
-    from flash_core_eval.scoring import NativeHead
-
-    head = NativeHead(torch.eye(3), None, 3)
-    hidden = torch.tensor([[2., 3., 1.]])
-    pairs = torch.tensor([[0, 2], [0, 1], [0, 2]])
-    for method in ("dense", "gather", "reuse"):
-        values = replay(hidden, head, pairs, operation="candidate", method=method)()
-        assert values.tolist() == [1, 3, 1]
-    margins = equal_length_margins(values, torch.ones(3, 1), pairs[:, 0])
-    assert margins.tolist() == [0, -1, 0]
-    with pytest.raises(ValueError):
-        equal_length_margins(values, torch.ones(3, 1), torch.arange(3))
-    lhs = torch.ones(2, 1, 3)
-    lse = torch.zeros(1, 2)
-    torch.testing.assert_close(merge(lhs, lse, lhs * 3, lse), lhs * 2)
-
-
 @pytest.mark.skipif(__import__("os").getenv("CORE_EVAL_TEST_SM90") != "1",
                     reason="requires explicit SM90 qualification")
 @pytest.mark.parametrize("block", [16, 32, 64])
 def test_tiled_hidden_replay(block):
-    from benchmarks.research.projection import replay
+    from flash_core_eval._tiled import _reduce, prepare_targets
     from flash_core_eval.scoring import NativeHead
 
     generator = torch.Generator(device="cuda").manual_seed(7)
@@ -516,9 +496,8 @@ def test_tiled_hidden_replay(block):
     pairs = torch.tensor([[0, 0], [0, 514], [18, 497]], device="cuda")
     logits = torch.nn.functional.linear(hidden, head.weight[:515]).float()
     expected = -logits.log_softmax(-1)[pairs[:, 0], pairs[:, 1]]
-    for operation in ("normalized", "greedy"):
-        run = replay(hidden, head, pairs, operation=operation, method="tiled", tile=(block, 32, 4))
-        if operation == "greedy":
-            assert torch.equal(run(), logits.argmax(-1))
-        else:
-            torch.testing.assert_close(run(), expected, rtol=0, atol=1e-3)
+    tile = (block, 32, 4)
+    torch.testing.assert_close(_reduce(hidden, head, None, tile=tile), logits.argmax(-1))
+    plan = prepare_targets(pairs, len(hidden), head.vocab_size)
+    scores = _reduce(hidden, head, pairs, tile=tile, target_plan=plan)
+    torch.testing.assert_close(scores, expected, rtol=0, atol=1e-3)

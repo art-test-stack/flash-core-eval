@@ -1380,7 +1380,7 @@ def test_real_gptlab_native_batch_bos(artifact, tmp_path):
     import copy
     from types import SimpleNamespace
     module = pytest.importorskip("gpt_lab.tokenizer.tokenizer")
-    from benchmarks.gptlab import GPTLabTokenizer
+    from gptlab import GPTLabTokenizer
     from flash_core_eval.evaluator import _load_dataset
     config = SimpleNamespace(name="local-byte", pat_str=r"(?s).", vocab_size=257,
                              special_tokens=SimpleNamespace(bos="<BOS>"))
@@ -1573,7 +1573,7 @@ def test_model_rank_text_digest_bound_to_manifest_and_prepared_routes(rank_artif
     ready = load_prepared(rank_artifact, "full", tokenizer=tok, cache_dir=cache)
     assert ds.source == ready.source
     assert ds.manifest_rank_text_sha256 == ready.manifest_rank_text_sha256 == digest
-    from benchmarks.fixtures import make_tiny_model
+    from fixtures import make_tiny_model
     from flash_core_eval.evaluator import FlashCoreEval
     model = make_tiny_model(1234, 128, 32, 2, 2, 2, 16, 64)
     for source in ((rank_artifact, "full"), ready):
@@ -1641,7 +1641,7 @@ def test_real_hf_split_special_tokens_invalidates_cache(tmp_path):
     row = dict(tiny_rows()[-1], prompt="ctx <sep>", full="ctx <sep> ans")
     artifact = make_artifact(tmp_path / "art", "full", None, [row], [TINY_TASKS[-1]])
     import copy
-    from benchmarks.fixtures import make_tiny_model
+    from fixtures import make_tiny_model
     from flash_core_eval.evaluator import FlashCoreEval, EvaluatorError
 
     class WrappedTokenizer:
