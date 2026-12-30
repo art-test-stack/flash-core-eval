@@ -203,32 +203,45 @@ evaluator.evaluate().print_summary()
 The example assumes each block calls `self.attention_fn` on Q, K and V after rotary
 embedding. If a layer calls a global function directly, assign it to an instance
 attribute in its constructor and call that attribute instead. The Python signatures
-stay unchanged. The adapter resolves `*` over a sequence of layers once at binding.
+stay unchanged. The adapter resolves `*` over a layer sequence or `ModuleDict`
+at binding. The path can name a function, a bound method or a kernel module.
+For a module, only its `forward` is replaced temporarily.
 
 | Native call | Layout | Packed evaluation |
 | --- | --- | --- |
 | PyTorch SDPA | `BHTD` | `is_causal=True`, no explicit mask. Preserves `scale` and supports GQA. |
+| SDPA-style wrapper | `THD` or `TBHD` | Set `attention_layout` explicitly. Q, K, V and the result share the layout. `THD` flattens rows in batch order. |
 | FlashAttention | `BTHD` | `causal=True`. Preserves `softmax_scale`, `softcap` and each layer’s `window_size`. |
 
 Use zero dropout during evaluation. Direct PyTorch SDPA is recognized automatically.
-For an SDPA wrapper, set `attention_layout="BHTD"`. Other callables must follow the
-FlashAttention convention above. Pass options explicitly at the call site using
+For SDPA wrappers, set `attention_layout` to `BHTD`, `THD` or `TBHD`. Other callables
+default to the `BTHD` FlashAttention convention. Pass options explicitly using
 keywords after Q, K and V. Do not hide scale or window defaults inside a wrapper.
 The adapter rejects `functools.partial` because substitution would lose bound values.
 A FlashAttention window of `(127, 0)` includes 127 previous tokens plus the current
 token. Layers can alternate with full causal attention, `(-1, -1)` or `(-1, 0)`.
 Arbitrary masks, right-looking windows and unknown arguments fail on substitution.
 
-- **Positions.** Supply a static sequence-first cache or `rope=("cos_cached", "sin_cached")`.
+- **Positions.** Use `positions="position_ids"` to pass logical positions as a
+  named forward argument. Both IDs and positions have shape `(batch, sequence)`.
+  Supply `max_context` if the config does not declare the context length.
+  Alternatively, supply a static cache or `rope=("cos_cached", "sin_cached")`.
+  Set `rope_axis` to the sequence dimension if it differs from zero.
   The model must read these attributes on each forward and slice from position zero.
   The adapter reindexes the tables for packed answers. The model keeps its own
   interleaved or split-half rotation.
-- **Output.** The default head path is `lm_head`. Return the linear head output
-  directly so the adapter can skip the full vocabulary projection. Models that
-  transform the logits or return structured outputs need a dedicated backend.
+- **Output.** By default, return the linear head (`lm_head`) output directly. For a structured
+  output or transformed logits, supply `project(head, hidden)`. This stops the
+  forward before the named head and calls your function with the live head and
+  selected states of shape `(N, width)`. Return the native logits `(N, vocab)`,
+  including any transformations after the head. For example, use
+  `project=lambda head, x: head(x).float()` if the model casts logits to FP32.
+  The head must take one hidden tensor and expose a vocabulary weight matrix.
+  This path uses Torch scoring with an unsharded vocabulary.
 - **Dimensions.** Set `max_context` and `vocab_size` when the cache length and
   output width exceed the valid limits and the configuration omits them. CUDA
-  sizing requires `model.config.num_attention_heads` or `model.config.n_heads`.
+  sizing needs `model.config.num_attention_heads`, `model.config.n_heads` or
+  an explicit `geometry=ModelGeometry(...)` from `flash_core_eval.model`.
   For a sharded vocabulary, provide the global vocabulary size and `vocab_range`.
 
 To compare native and packed execution on a small input, use

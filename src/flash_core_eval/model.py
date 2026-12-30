@@ -6,8 +6,8 @@ compute/output dtype semantics. Model backends declare capabilities.
 Attention substitution and eval/train state restore on
 normal and exceptional exit.
 
-HF detection is duck-typed, with lazy Transformers imports. Other families use
-an explicit backend (GPT-Lab glue and its exact pin live in benchmarks/gptlab.py).
+HF detection is duck-typed, with lazy Transformers imports. Other models use
+instance paths or an explicit backend.
 Native HF attention takes (B,H,T,D) and returns (B,T,H,D). The branch operation
 uses contiguous q=(T,Hq,D), k/v=(T,Hkv,D), compact segments and logical positions.
 Native windows normalize through normalize_window before dispatch. Unsupported
@@ -106,7 +106,7 @@ class Capabilities:
     head_dtype: torch.dtype       # lm_head weight storage dtype; projection compute dtype follows the trunk compute/autocast dtype, as native
     tied_embeddings: bool         # lm_head.weight is the input embedding
     max_context: int              # model capacity: physical width must fit this
-    attn_layout: str              # native attention tensor layout: "BTHD" (GPT-Lab) or "BHTD" (HF registry)
+    attn_layout: str              # native query, key and value layout
     attn_impl: str                # native attention implementation name
 
 
@@ -116,7 +116,7 @@ class TrunkOutput:
 
 
 class ModelBackend(Protocol):
-    """Model-family glue. GPT-Lab's implementation lives in benchmarks/gptlab.py."""
+    """Native forward, attention substitution and selected output projection."""
 
     attn_layout: str
 
@@ -150,7 +150,7 @@ _inference_lock = threading.RLock()
 
 
 class ModelAdapter:
-    """Wrap a live causal LM, or describe one with attention, rope and lm_head paths.
+    """Wrap a live causal LM, or specify attention, positions and output by name.
 
     Pass an unbound path specification to FlashCoreEval(model, tokenizer, batch_size=4, adapter=...).
     Bind Hugging Face models and explicit backends with ModelAdapter(model, tokenizer, ...).
@@ -158,14 +158,15 @@ class ModelAdapter:
 
     def __init__(self, model=None, tokenizer=None, *, backend: Optional[ModelBackend] = None,
                  max_rows: Optional[int] = None, trunk=None, vocab_range: tuple[int, int] | None = None,
-                 attention: str | None = None, rope: str | tuple[str, str] | None = None, **options):
-        if attention is not None or rope is not None or options:
+                 attention: str | None = None, rope: str | tuple[str, str] | None = None,
+                 positions: str | None = None, **options):
+        if attention is not None or rope is not None or positions is not None or options:
             from ._custom import CustomBackend
             if model is not None or tokenizer is not None or backend is not None or trunk is not None:
                 raise TypeError("pass custom paths alone via FlashCoreEval(..., adapter=ModelAdapter(...))")
-            if not attention or not rope:
-                raise TypeError("custom models require attention and rope paths")
-            backend = CustomBackend(attention, rope, **options)
+            if not attention or (rope is None) == (positions is None):
+                raise TypeError("custom models require attention and exactly one of rope or positions")
+            backend = CustomBackend(attention, rope, positions=positions, **options)
         elif model is None:
             raise TypeError("an unbound ModelAdapter requires custom model paths only")
         elif backend is None:
@@ -365,6 +366,8 @@ class ModelAdapter:
             positions = positions.to(self.device)
         trunk = self._trunk or self.backend.trunk
         if attention_op is not None:
+            if logical_positions is None and self.capabilities.attn_layout == "THD":
+                logical_positions = _default_positions(*input_ids.shape).view(input_ids.shape)
             with self.attention_override(attention_op, segments=segments, positions=logical_positions):
                 if segments is not None and not self._packed_rope_checked and isinstance(self.backend, HFBackend):
                     with self.backend.check_rope(self.model, positions):
@@ -398,7 +401,7 @@ def hf_backend(model) -> ModelBackend:
         return HFBackend()
     raise UnsupportedModelError(
         "model is not HF-style (needs .model/.lm_head/.config._attn_implementation); "
-        "pass an explicit backend, e.g. benchmarks/gptlab.gptlab_adapter for GPT-Lab")
+        "supply a ModelAdapter with custom paths or an explicit backend")
 
 
 def _rope_type(cfg) -> str:

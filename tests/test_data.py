@@ -207,6 +207,11 @@ def tok():
     return TinyTokenizer()
 
 
+@pytest.fixture()
+def prepared(artifact, tok, tmp_path):
+    return load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
+
+
 def expected_prepared(tok: TinyTokenizer):
     """Hand-computed expected flat rows for tiny_rows() (uncropped)."""
     bos = tok.get_bos_token_id()
