@@ -26,7 +26,7 @@ import torch
 import torch.distributed as dist
 
 from . import data as D
-from .batching import batch_limits
+from .batching import _plan_batches, batch_limits
 from .sampling import (
     StratifiedReport, StratumReport, StratifiedTaskReport, task_weights, weighted_core_alpha,
     _validate_alpha,
@@ -43,16 +43,7 @@ from .attention import (
     get_attention_backend,
 )
 from .data import PreparedDataset
-from .layout import (
-    MAX_LOGICAL_CONTEXT,
-    MAX_ROWS_PER_FORWARD,
-    PackedBatch,
-    _PromptBatch,
-    _plan_multi_prefix,
-    _plan_prompt_only, _can_collapse, _crop_row,
-    plan_ordinary,
-    plan_packed,
-)
+from .layout import MAX_LOGICAL_CONTEXT, MAX_ROWS_PER_FORWARD, PackedBatch, _PromptBatch
 from .model import HFBackend, ModelAdapter, UnsupportedModelError
 from .scoring import (
     NativeHead,
@@ -164,57 +155,10 @@ def _native_head(adapter: ModelAdapter, compute_dtype: torch.dtype, backend, sco
     ).validate()
 
 
-# --------------------------------------------------------------------------- #
-# Batch run — ONE execution/scoring path for ordinary AND packed batches      #
-# --------------------------------------------------------------------------- #
-
-
-def _plan_batches(rows, *, strategy, max_rows, max_context, max_width, pad_token_id, scoring,
-                  max_batch_tokens=None, batch_size=None, share=True, omit_suffix=True, expanded_limit=None, input_limits=None):
-    if strategy == "packed-multi":
-        bounds = {} if batch_size is None else {"max_inputs": batch_size}
-        batches = _plan_multi_prefix(rows, max_rows=max_rows, max_context=max_context,
-                                     max_width=max_width, share=share, omit_suffix=omit_suffix,
-                                     input_limits=input_limits, **bounds)
-    elif strategy == "packed":
-        bounds = {} if batch_size is None else {"_max_inputs": batch_size}
-        batches = plan_packed(rows, max_rows=max_rows, max_context=max_context, max_width=max_width,
-                              _input_limits=input_limits, **bounds)
-    else:
-        bounds = dict(max_rows=max_rows, max_context=max_context, pad_token_id=pad_token_id,
-                      _input_limits=input_limits)
-        if max_batch_tokens is not None:
-            bounds.update(max_tokens=max_batch_tokens, max_physical_tokens=max_batch_tokens)
-        else:
-            bounds["max_tokens"] = max(1024, max_context)
-        if strategy == "combined":
-            batches = _plan_prompt_only(rows, **bounds, expanded_limit=expanded_limit)
-        else:
-            batches = plan_ordinary(rows, **bounds)
-    for b in batches:  # never silently disable a limit
-        if b.n_rows > max_rows:
-            raise EvaluatorError(f"planned batch violates row bound: rows={b.n_rows}>{max_rows}")
-        if isinstance(b, PackedBatch):
-            if b.physical_width > max_width or b.logical_context > max_context:
-                raise EvaluatorError(
-                    f"planned packed batch violates bounds: physical_width={b.physical_width}>"
-                    f"{max_width} or logical_context={b.logical_context}>{max_context}"
-                )
-        elif b.width > max_context:
-            raise EvaluatorError(
-                f"planned batch violates bounds: width={b.width}>{max_context}"
-            )
-    planned_rows = (Counter(m.question_id for batch in batches for m in batch.row_meta)
-                    if scoring in ("rank", "auto") and strategy in ("packed", "packed-multi") else {})
-    return batches, planned_rows
-
-
 def _score_mapping(batch):
     ids = batch.input_ids
     device = ids.device
     packed = isinstance(batch, PackedBatch)
-    prompt = isinstance(batch, _PromptBatch)
-    W = ids.shape[-1]
     row_slice: dict[int, tuple[int, int]] = {}
     packed_maps: list[torch.Tensor] = []
     target_positions: list[int] = []
@@ -227,7 +171,7 @@ def _score_mapping(batch):
             packed_maps.append(sm)
             n = sm.shape[0]
         else:
-            start = m.segment * W if prompt else r * W
+            start = m.segment * batch.width
             target_positions.extend(range(start + m.score_start, start + m.score_end))
             n = m.score_end - m.score_start
         row_slice[r] = (offset, offset + n)
@@ -235,54 +179,21 @@ def _score_mapping(batch):
     if not row_slice:
         return None
     if packed:
+        source = batch._source_rows
         score_map = torch.cat(packed_maps).to(device=device, dtype=torch.long)
         keys, target_indices = score_map[:, 0], score_map[:, 1]
     else:
+        source = batch.options if isinstance(batch, _PromptBatch) else ()
         target_indices = torch.tensor(target_positions, dtype=torch.long, device=device)
         keys = target_indices - 1
-    if prompt:
-        targets = torch.tensor([token for r in batch.options for token in r.token_ids[r.score_start:r.score_end]],
-                               dtype=torch.long, device=device)
-    elif packed and batch._source_rows:
-        targets = torch.tensor([token for r in row_slice for token in
-                                batch._source_rows[r].token_ids[batch.row_meta[r].score_start:batch.row_meta[r].score_end]],
+    if source:
+        targets = torch.tensor([token for r in source for token in r.token_ids[r.score_start:r.score_end]],
                                dtype=torch.long, device=device)
     else:
         if int(target_indices.min()) < 0 or int(target_indices.max()) >= ids.numel():
             raise EvaluatorError("target index outside the prepared batch")
         targets = ids.reshape(-1)[target_indices].long()
     return keys, targets, row_slice
-
-
-def _prepare_batches(rows, *, max_questions=None, grouped=False, **limits):
-    if max_questions is None and not grouped:
-        batches, planned_rows = _plan_batches(rows, **limits)
-    else:
-        groups = {}
-        for row in rows:
-            groups.setdefault(row.question_id, []).append(row)
-        pools = {}
-        for members in groups.values():
-            kind = "conditional"
-            if grouped:
-                if members[0].kind == "lm":
-                    kind = "lm"
-                elif _can_collapse([_crop_row(r, limits["max_context"]) for r in members]):
-                    kind = "prompt"
-            pools.setdefault(kind, []).append(members)
-        batches, planned_rows = [], Counter()
-        for kind, questions in pools.items():
-            size = max_questions or len(questions)
-            bounds = limits
-            if kind != "conditional":
-                inputs = limits["batch_size"] or limits["max_rows"]
-                bounds = limits | dict(strategy="combined", max_rows=min(limits["max_rows"], inputs))
-            for start in range(0, len(questions), size):
-                chunk = [r for group in questions[start:start + size] for r in group]
-                current, sizes = _plan_batches(chunk, **bounds)
-                batches.extend(current)
-                planned_rows.update(sizes)
-    return batches, planned_rows
 
 
 @dataclass(slots=True)
@@ -666,6 +577,19 @@ class _EvalConfig:
         if not isinstance(self.device_mesh, _Groups):
             self.device_mesh = _Groups(self.device_mesh, self.device)
 
+    @property
+    def expanded_limit(self):
+        if torch.device(self.device).type == "cuda":
+            return self.max_rows
+        return min(self.max_rows or MAX_ROWS_PER_FORWARD, MAX_ROWS_PER_FORWARD)
+
+    @property
+    def pack_within_context(self):
+        # Only CUDA multi-root packing may span more than one logical context.
+        return self.strategy == "packed" or (
+            self.strategy == "packed-multi" and torch.device(self.device).type != "cuda"
+        )
+
     def validate(self) -> "_EvalConfig":
         """Normalize defaults in place and enforce option compatibility."""
         if self.tasks is None:
@@ -674,8 +598,7 @@ class _EvalConfig:
             self.tasks = D.select_tasks(self.tasks)
         if self.residency not in ("cpu", "device"):
             raise EvaluatorError("residency must be cpu or device")
-        requested_device = torch.device(self.device)
-        cuda = requested_device.type == "cuda"
+        cuda = torch.device(self.device).type == "cuda"
         if self.strategy == "auto":
             if self.attention_backend in ("fa4-mask", "fa4-sparse", *FA4_VARLEN_BACKENDS, *HOPPER_BACKENDS):
                 self.strategy = "packed-multi"
@@ -805,9 +728,7 @@ def _context_bound(cfg: _EvalConfig, adapter) -> int:
         ctx = min(ctx, MAX_LOGICAL_CONTEXT)
     if cfg.max_batch_tokens is not None and (type(cfg.max_batch_tokens) is not int or cfg.max_batch_tokens < 1):
         raise EvaluatorError("max_batch_tokens must be a positive integer")
-    packed = cfg.strategy in ("packed", "packed-multi")
-    cuda = torch.device(cfg.device).type == "cuda"
-    if packed and cfg.max_batch_tokens is not None and cfg.max_batch_tokens > ctx and (cfg.strategy == "packed" or not cuda):
+    if cfg.pack_within_context and cfg.max_batch_tokens is not None and cfg.max_batch_tokens > ctx:
         raise EvaluatorError("packing wider than the context requires CUDA and strategy='packed-multi'")
     return ctx
 
@@ -900,38 +821,16 @@ def _select_rows(cfg, ds, question_tasks, selected_order):
 def _bind_plan(monitor, rows, head):
     """Plan batches, bind attention providers and build per-batch operations."""
     cfg, adapter, dev, ctx = monitor.config, monitor.adapter, monitor.device, monitor.context
-    cuda = dev.type == "cuda"
-    packed = cfg.strategy in ("packed", "packed-multi")
-    # A CUDA multi-root row can exceed logical context while every tree stays in range.
-    batch_size, limits, tokens = monitor.setup_batching(rows, ctx)
-    packed_width = tokens if packed and tokens is not None else ctx
-
-    pad = D.get_pad_token_id(monitor.tokenizer)
-    if not cuda:
-        batch_size = min(batch_size, MAX_ROWS_PER_FORWARD)
-    max_rows = batch_size
-    # Packing counts trees separately from expanded option rows.
-    if packed:
-        max_rows = max(1, len(rows)) if cuda else MAX_ROWS_PER_FORWARD
-    elif adapter.max_rows is not None:
-        max_rows = min(max_rows, adapter.max_rows)
-    if cfg.max_rows is not None:
-        max_rows = min(max_rows, cfg.max_rows)
+    batches = _plan_batches(rows, cfg, ctx, monitor.setup_batching(rows, ctx),
+                            pad_token_id=D.get_pad_token_id(monitor.tokenizer), adapter_max_rows=adapter.max_rows)
+    planned_rows = (Counter(r.question_id for r in rows)
+                    if cfg.scoring != "exact" and cfg.strategy in ("packed", "packed-multi") else {})
     storage = dev if cfg.residency == "device" else torch.device("cpu")
-    expanded_limit = cfg.max_rows
-    if not cuda:
-        expanded_limit = min(expanded_limit or MAX_ROWS_PER_FORWARD, MAX_ROWS_PER_FORWARD)
-    batches, planned_rows = _prepare_batches(
-        rows, strategy=cfg.strategy, grouped=cfg.routing == "by_question_type",
-        max_rows=max_rows, max_context=ctx,
-        max_width=packed_width, pad_token_id=pad, scoring=cfg.scoring,
-        max_batch_tokens=tokens, batch_size=batch_size, input_limits=limits,
-        max_questions=cfg.max_questions_per_forward,
-        share=cfg.share_prefix, omit_suffix=cfg.omit_suffix, expanded_limit=expanded_limit)
     layout = hashlib.sha256() if cfg.device_mesh.tp is not None else None
     providers = {cfg.attention_backend: monitor.attention}
     forwards, choices, lm_parts = [], [], []
-    expected = sum(r.score_end - r.score_start for r in (_crop_row(row, ctx) for row in rows))
+    # A left crop drops the entire span if the first predictor is lost.
+    expected = sum(r.score_end - r.score_start for r in rows if r.score_start > r.length - ctx)
     events = 0
     for batch in batches:
         mapping = _score_mapping(batch)

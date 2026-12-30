@@ -15,7 +15,7 @@ See Row, OrdinaryBatch, PackedBatch and the public planners for their fields.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterator, Sequence
 
 import torch
@@ -209,18 +209,7 @@ def _crop_row(row: Row, max_context: int) -> Row:
     if row.length <= max_context:
         return row
     n, s, e, _ = _crop_span(row.length, row.score_start, row.score_end, max_context)
-    ids = row.token_ids[-n:]
-    return Row(
-        question_id=row.question_id,
-        option=row.option,
-        kind=row.kind,
-        token_ids=ids,
-        score_start=s,
-        score_end=e,
-        gold=row.gold,
-        task=row.task,
-        cropped=True,
-    )
+    return replace(row, token_ids=row.token_ids[-n:], score_start=s, score_end=e, cropped=True)
 
 
 def _common_prefix_len(seqs: Sequence[Sequence[int]]) -> int:
@@ -292,7 +281,7 @@ def plan_ordinary(
         cap = _input_limits[r.question_id] if _input_limits else max_rows
         if cur and (len(cur) + 1 > min(limit, cap) or cur_tokens + r.length > max_tokens
                     or physical_overflow or (_expanded_limit and expanded + size > _expanded_limit)):
-            batches.append(_make_ordinary(cur, max_rows, max_tokens, max_context, pad_token_id))
+            batches.append(_make_ordinary(cur, max_rows, max_tokens, max_context, pad_token_id, _prompts))
             cur, cur_tokens, next_width = [], 0, r.length
             limit, expanded = max_rows, 0
         limit = min(limit, cap)
@@ -301,15 +290,15 @@ def plan_ordinary(
         cur.append(item)
         cur_tokens += r.length
     if cur:
-        batches.append(_make_ordinary(cur, max_rows, max_tokens, max_context, pad_token_id))
+        batches.append(_make_ordinary(cur, max_rows, max_tokens, max_context, pad_token_id, _prompts))
     return batches
 
 
-def _plan_length_aware(rows, **kwargs):
-    maxima = {}
+def _by_question(rows):
+    groups = {}
     for row in rows:
-        maxima[row.question_id] = max(maxima.get(row.question_id, 0), min(row.length, kwargs["max_context"]))
-    return plan_ordinary(sorted(rows, key=lambda row: maxima[row.question_id]), **kwargs)
+        groups.setdefault(row.question_id, []).append(row)
+    return groups
 
 
 def _can_collapse(rows):
@@ -323,44 +312,19 @@ def _can_collapse(rows):
 def _plan_prompt_only(rows, *, max_rows, max_context, max_tokens=1024, pad_token_id=0,
                       max_physical_tokens=None, expanded_limit=None, _input_limits=None):
     """Collapse eligible choices and pool their predictors with other causal rows."""
-    groups = {}
-    for row in rows:
-        groups.setdefault(row.question_id, []).append(row)
-    inputs, prompts, originals = [], {}, {}
-    for qid, members in groups.items():
+    groups, prompts = [], {}
+    for qid, members in _by_question(rows).items():
         clipped = [_crop_row(r, max_context) for r in members]
-        if not _can_collapse(clipped) or (expanded_limit and len(members) > expanded_limit):
-            originals.update(((qid, r.option), r) for r in clipped)
-            inputs.extend(members)
-            continue
-        first = clipped[0]
-        prefix = first.token_ids[:first.score_start]
-        prompts[qid] = list(zip(clipped, (r.length for r in members)))
-        inputs.append(Row(qid, first.option, first.kind, prefix, len(prefix), len(prefix),
-                          first.gold, first.task, first.cropped))
-
-    batches = _plan_length_aware(inputs, max_rows=max_rows, max_context=max_context,
-                                max_tokens=max_tokens, pad_token_id=pad_token_id,
-                                max_physical_tokens=max_physical_tokens, _input_limits=_input_limits,
-                                _expanded_limit=expanded_limit, _prompts=prompts)
-    for i, batch in enumerate(batches):
-        collapsed = {m.question_id for m in batch.row_meta if m.question_id in prompts}
-        if not collapsed:
-            continue
-        options, metadata = [], []
-        for r, meta in enumerate(batch.row_meta):
-            if meta.question_id in collapsed:
-                for option, length in prompts[meta.question_id]:
-                    options.append(option)
-                    metadata.append(_row_meta(option, length, r))
-            else:
-                options.append(originals[meta.question_id, meta.option])
-                metadata.append(meta)
-        fields = vars(batch).copy()
-        fields.update(row_meta=metadata,
-                      score_spans=torch.tensor([(m.score_start, m.score_end) for m in metadata], dtype=torch.int32))
-        batches[i] = _PromptBatch(**fields, options=tuple(options), collapsed=collapsed)
-    return batches
+        if _can_collapse(clipped) and (not expanded_limit or len(members) <= expanded_limit):
+            prompts[qid] = [(r.length, option) for r, option in zip(members, clipped)]
+            first = clipped[0]
+            members = [replace(first, token_ids=first.token_ids[:first.score_start], score_end=first.score_start)]
+        groups.append(members)
+    groups.sort(key=lambda group: min(max_context, max(r.length for r in group)))
+    inputs = [r for group in groups for r in group]
+    return plan_ordinary(inputs, max_rows, max_tokens, max_context=max_context, pad_token_id=pad_token_id,
+                         max_physical_tokens=max_physical_tokens, _input_limits=_input_limits,
+                         _expanded_limit=expanded_limit, _prompts=prompts)
 
 
 def _row_meta(row: Row, original_length: int, segment: int) -> RowMeta:
@@ -370,12 +334,22 @@ def _row_meta(row: Row, original_length: int, segment: int) -> RowMeta:
                    score_end=row.score_end, segment=segment)
 
 
-def _make_ordinary(prepped, max_rows, max_tokens, max_context, pad_token_id) -> OrdinaryBatch:
-    return _ordinary_batch(
-        [r.token_ids for _, r in prepped], [r.length for _, r in prepped],
-        [_row_meta(r, original_length, i) for i, (original_length, r) in enumerate(prepped)],
+def _make_ordinary(prepped, max_rows, max_tokens, max_context, pad_token_id, prompts) -> OrdinaryBatch:
+    metadata, options, collapsed = [], [], set()
+    for i, (length, row) in enumerate(prepped):
+        group = prompts.get(row.question_id) if prompts else None
+        if group:
+            collapsed.add(row.question_id)
+        for original, option in group or ((length, row),):
+            metadata.append(_row_meta(option, original, i))
+            options.append(option)
+    batch = _ordinary_batch(
+        [r.token_ids for _, r in prepped], [r.length for _, r in prepped], metadata,
         max_rows, max_tokens, max_context, pad_token_id,
     )
+    if collapsed:
+        return _PromptBatch(**vars(batch), options=tuple(options), collapsed=collapsed)
+    return batch
 
 
 def _ordinary_batch(token_rows, lengths, row_meta, max_rows, max_tokens, max_context, pad_token_id) -> OrdinaryBatch:

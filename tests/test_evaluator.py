@@ -268,12 +268,13 @@ def test_real_hf_special_content_padding_and_crop(tmp_path, monkeypatch, eos, pa
         assert list(row.token_ids[start:end]) == [1, 2]
         native_greedy[row.question_id] = logits[start-1:end-1].argmax(-1).tolist()
     batches = []
-    original = evaluator_mod.plan_ordinary
+    from flash_core_eval import batching
+    original = batching.plan_ordinary
     def capture(*args, **kwargs):
         planned = original(*args, **kwargs)
         batches.extend(planned)
         return planned
-    monkeypatch.setattr(evaluator_mod, "plan_ordinary", capture)
+    monkeypatch.setattr(batching, "plan_ordinary", capture)
     results = []
     for strategy in ("ordinary", "packed"):
         result = evaluate(model, tokenizer, (art, "full"), return_details=True, device="cpu", strategy=strategy,
@@ -617,15 +618,13 @@ def test_strict_rejects_missing_question_group(tmp_path, model, tok):
 
 
 def test_ordinary_long_context_planning():
-    """Check both CPU plans without running a long-context forward."""
+    """Plan with and without a question limit, without a long-context forward."""
     from flash_core_eval.layout import Row
 
     rows = [Row("q", 0, "lm", range(1500), 1498, 1500)]
-    limits = dict(strategy="ordinary", max_rows=1, max_context=4096, max_width=4096,
-                  pad_token_id=0, scoring="exact")
-    (direct,), _ = evaluator_mod._plan_batches(rows, **limits)
-    (planned,), _ = evaluator_mod._prepare_batches(rows, batch_size=1, **limits)
-    for batch in (direct, planned):
+    for limit in (None, 1):
+        cfg = evaluator_mod._EvalConfig("cpu", 1, strategy="ordinary", max_questions_per_forward=limit).validate()
+        batch, = evaluator_mod._plan_batches(rows, cfg, 4096, (1, None, None), pad_token_id=0)
         assert not batch.row_meta[0].cropped
         assert batch.positions[0].tolist() == list(range(1500))
         assert batch.score_spans.tolist() == [[1498, 1500]]
@@ -2852,11 +2851,10 @@ def test_memory_follows_cropped_inputs_not_model_context(monkeypatch):
     assert limits([long], 2048, 1) == limits([long], 131072, 1)
     assert limits([long], 128, 1)[2] == limits([short], 128, 1)[2]
     free = 260 << 20
-    maximum, per_input, tokens = limits([short, long], 131072, 4)
-    assert 640 <= tokens < 1024
-    batches, _ = evaluator_mod._plan_batches(
-        [short, long], strategy="combined", max_rows=maximum, input_limits=per_input,
-        max_context=131072, max_width=131072, max_batch_tokens=tokens, pad_token_id=0, scoring="exact")
+    cfg = evaluator_mod._EvalConfig("cuda", 4, max_seq_len=131072).validate()
+    sizing = batch_limits(adapter, cfg, scoring, [short, long], 131072)
+    assert 640 <= sizing[2] < 1024
+    batches = evaluator_mod._plan_batches([short, long], cfg, 131072, sizing, pad_token_id=0)
     assert [b.input_ids.numel() for b in batches] == [128, 512]  # padding would exceed the budget
     free = 128 << 20
     with pytest.raises(ValueError, match="need at least 512"):
