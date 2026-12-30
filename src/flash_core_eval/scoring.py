@@ -351,47 +351,6 @@ def lm_match(hidden: torch.Tensor, head: NativeHead, pairs: torch.Tensor) -> tor
     return am[p[:, 0]] == p[:, 1]
 
 
-def _torch_event_scores(
-    hidden: torch.Tensor, head: NativeHead, all_pairs: torch.Tensor, *, mode: str, target_plan=None
-) -> torch.Tensor:
-    """S1 Torch/native per-event scores: exact conditional NLL (one LSE per
-    unique state) in ``mode="exact"``, rank-only candidate-logit proxy (zero
-    LSE) in ``mode="rank"``."""
-    if mode == "exact":
-        if all_pairs.shape[0] == 0:
-            return torch.empty(0, dtype=head.output_dtype, device=hidden.device)
-        return token_nll(hidden, head, all_pairs)
-    # Rank-only: project only candidate weight rows, once, for all questions
-    # at once; zero LSE.
-    if head.vocab_range is not None:
-        if target_plan is None:
-            events, local = _owned_targets(all_pairs, head.vocab_range)
-            candidates, inverse = torch.unique(local, return_inverse=True)
-        else:
-            events, candidates, inverse = (t.to(hidden.device) for t in target_plan)
-        values = hidden.new_zeros(len(all_pairs), dtype=head.output_dtype)
-        logits = head._linear(hidden, candidates)
-        values[events] = logits[all_pairs[events, 0], inverse]
-        head.reduce(values)
-        return -values
-    states = all_pairs[:, 0]
-    cands = all_pairs[:, 1]
-    if target_plan is None:
-        used_states, s_inv = torch.unique(states, return_inverse=True)
-        uniq_cands, c_inv = torch.unique(cands, return_inverse=True)
-        hidden = hidden[used_states]
-    else:
-        s_inv = states
-        uniq_cands, c_inv = (t.to(hidden.device) for t in target_plan)
-    if head.native_projection is not None:
-        # A live adaptation can replace the linear head after layout preparation.
-        logits = head.project(hidden)[:, uniq_cands]
-    else:
-        logits = (head._linear(hidden, uniq_cands) if target_plan is not None else
-                  head.project(hidden, rows=uniq_cands))
-    return -logits[s_inv, c_inv].to(head.output_dtype)
-
-
 @dataclass(frozen=True, slots=True)
 class _ScorePass:
     mode: str
@@ -436,7 +395,7 @@ def _plan_scores(batch, event_pairs, row_slice, planned_rows, scoring, limit, st
     for r in row_slice:
         groups.setdefault(batch.row_meta[r].question_id, []).append(r)
 
-    mode_by_q: dict[str, str] = {}
+    rows_by_mode = {"exact": [], "rank": []}
     lm_parts: list[tuple[str, int, int]] = []  # question, start, end
     for qid, members in groups.items():
         packed_rank = (rank and packed
@@ -444,27 +403,25 @@ def _plan_scores(batch, event_pairs, row_slice, planned_rows, scoring, limit, st
                        and len(members) >= 2 and len(members) == planned_rows[qid]
                        and all(batch.score_map[r].shape[0] == 1 for r in members)
                        and len({int(batch.score_map[r][0, 0]) for r in members}) == 1)
-        mode_by_q[qid] = "rank" if packed_rank or (rank and prompt and qid in batch.collapsed) else "exact"
+        mode = "rank" if packed_rank or (rank and prompt and qid in batch.collapsed) else "exact"
         for r in members:
             if batch.row_meta[r].kind == "lm":
-                a, b = row_slice[r]
-                lm_parts.append((qid, a, b))
+                lm_parts.append((qid, *row_slice[r]))
+            else:
+                rows_by_mode[mode].append(r)
 
     # Both modes use the existing scoring op. Exact normalization sees only
     # its referenced states when a candidate-only group shares the batch.
-    has_rank = "rank" in mode_by_q.values()
     lm_pairs = torch.cat([event_pairs[a:b] for _, a, b in lm_parts]) if lm_parts else None
     passes = []
-    for mode in ("exact", "rank"):
-        pass_rows = [r for qid, members in groups.items() if mode_by_q[qid] == mode
-                     for r in members if batch.row_meta[r].kind != "lm"]
+    for mode, pass_rows in rows_by_mode.items():
         if not pass_rows:
             continue
         lengths = [row_slice[r][1] - row_slice[r][0] for r in pass_rows]
         pairs = (event_pairs if pass_rows == list(row_slice) else
                  torch.cat([event_pairs[slice(*row_slice[r])] for r in pass_rows]))
         states = None
-        if has_rank or lm_pairs is not None:
+        if rows_by_mode["rank"] or lm_pairs is not None:
             states, local = torch.unique(pairs[:, 0], return_inverse=True)
             pairs = torch.stack((local, pairs[:, 1]), dim=1)
         chunks = []
@@ -482,17 +439,13 @@ def _plan_scores(batch, event_pairs, row_slice, planned_rows, scoring, limit, st
                                  states.to(storage) if states is not None else None, indices,
                                  tuple(chunks),
                                  None if chunks else metadata(pairs, n_states)))
-    lm_map = None
+    lm_map = full_states = None
     if lm_parts:
         lm_map = tuple(t.to(storage) for t in torch.unique(lm_pairs[:, 0], return_inverse=True))
         lm_pairs = lm_pairs.to(storage)
-    # In mixed batches, project exact and greedy states together, in that order.
-    full_states = None
-    if has_rank:
-        full = [step.states for step in passes if step.mode == "exact"]
-        if lm_pairs is not None:
-            full.append(lm_map[0])
-        full_states = torch.cat(full) if full else torch.empty(0, dtype=torch.long, device=storage)
+        if rows_by_mode["rank"]:
+            # Keep candidate-only states out of the exact + greedy projection.
+            full_states = torch.cat((passes[0].states, lm_map[0])) if rows_by_mode["exact"] else lm_map[0]
     return _ScorePlan(lm_parts, lm_pairs, lm_map, full_states, passes)
 
 
@@ -530,7 +483,39 @@ class TorchScoringBackend:
     impl = "s1-native-head"
 
     def event_scores(self, hidden, head, pairs, *, mode, target_plan=None):
-        return _torch_event_scores(hidden, head, pairs, mode=mode, target_plan=target_plan)
+        """Return exact conditional NLLs or negated candidate logits for ranking."""
+        if mode == "exact":
+            if pairs.shape[0] == 0:
+                return torch.empty(0, dtype=head.output_dtype, device=hidden.device)
+            return token_nll(hidden, head, pairs)
+
+        if head.vocab_range is not None:
+            if target_plan is None:
+                events, local = _owned_targets(pairs, head.vocab_range)
+                candidates, inverse = torch.unique(local, return_inverse=True)
+            else:
+                events, candidates, inverse = (t.to(hidden.device) for t in target_plan)
+            values = hidden.new_zeros(len(pairs), dtype=head.output_dtype)
+            logits = head._linear(hidden, candidates)
+            values[events] = logits[pairs[events, 0], inverse]
+            head.reduce(values)
+            return -values
+
+        states = pairs[:, 0]
+        if target_plan is None:
+            used, states = torch.unique(states, return_inverse=True)
+            candidates, inverse = torch.unique(pairs[:, 1], return_inverse=True)
+            hidden = hidden[used]
+        else:
+            candidates, inverse = (t.to(hidden.device) for t in target_plan)
+        if head.native_projection is not None:
+            # A live adaptation can replace the linear head after layout preparation.
+            logits = head.project(hidden)[:, candidates]
+        elif target_plan is None:
+            logits = head.project(hidden, rows=candidates)
+        else:
+            logits = head._linear(hidden, candidates)
+        return -logits[states, inverse].to(head.output_dtype)
 
     def lm_argmax(self, hidden, head):
         return lm_argmax(hidden, head)
@@ -637,38 +622,23 @@ class CudaScoringBackend:
         """One tiny dispatch per op at load: proves the artifact kernels really
         execute and surfaces original errors chained, before any batch."""
         try:
-            d = 8
-            h = torch.zeros(2, d, device=self.device)
-            w = torch.zeros(4, d, device=self.device)
-            s = torch.tensor([0, 1], dtype=torch.long, device=self.device)
-            t = torch.tensor([0, 1], dtype=torch.long, device=self.device)
-            self._dispatch("candidate_scores",
-                h, w, s, t, valid_vocab=4, compute_dtype=torch.float32, output_dtype=torch.float32
-            )
-            self._dispatch("exact_state_lse",
-                h, w, valid_vocab=4, compute_dtype=torch.float32, output_dtype=torch.float32
-            )
-            self._dispatch("exact_lm_argmax",
-                h, w, valid_vocab=4, compute_dtype=torch.float32, output_dtype=torch.float32
-            )
+            hidden = torch.zeros(2, 8, device=self.device)
+            head = NativeHead(torch.zeros(4, 8, device=self.device), bias=None, valid_vocab=4)
+            indices = torch.arange(2, device=self.device)
+            self._dispatch("candidate_scores", hidden, head, indices, indices)
+            self._dispatch("exact_state_lse", hidden, head)
+            self._dispatch("exact_lm_argmax", hidden, head)
         except Exception as e:
             raise UnsupportedBackendError(
                 f"cuda scoring backend load/exec probe failed (artifact={self.artifact}): "
                 f"{type(e).__name__}: {e}"
             ) from e
 
-    def _dispatch(self, name, *args, **kwargs):
+    def _dispatch(self, name, hidden, head, *args, **kwargs):
         return getattr(self.module, name)(
-            *args, ops_provider=self._ops_provider, **kwargs
-        )
-
-    def _head_kwargs(self, head: NativeHead) -> dict:
-        return dict(
-            bias=head.bias,
-            valid_vocab=head.valid_vocab,
-            compute_dtype=head.compute_dtype,
-            output_dtype=head.output_dtype,
-            softcap=head.softcap,
+            hidden, head.weight, *args, bias=head.bias, valid_vocab=head.valid_vocab,
+            compute_dtype=head.compute_dtype, output_dtype=head.output_dtype,
+            softcap=head.softcap, ops_provider=self._ops_provider, **kwargs,
         )
 
     def event_scores(self, hidden, head, pairs, *, mode, target_plan=None):
@@ -678,23 +648,21 @@ class CudaScoringBackend:
         head.validate()
         s = torch.as_tensor(pairs[:, 0], dtype=torch.long, device=hidden.device)
         t = torch.as_tensor(pairs[:, 1], dtype=torch.long, device=hidden.device)
-        kw = self._head_kwargs(head)
         if not len(pairs):
             return torch.empty(0, dtype=head.output_dtype, device=hidden.device)
         if mode == "exact" and target_plan is None:
-            return self._dispatch("exact_token_nll", hidden, head.weight, s, t, **kw).nll
-        target = self._dispatch("candidate_scores", hidden, head.weight, s, t,
-                                _prepared=target_plan is not None, **kw).logits
+            return self._dispatch("exact_token_nll", hidden, head, s, t).nll
+        target = self._dispatch("candidate_scores", hidden, head, s, t, _prepared=target_plan is not None).logits
         if mode == "rank":
             return -target
-        lse = self._dispatch("exact_state_lse", hidden, head.weight, **kw).lse
+        lse = self._dispatch("exact_state_lse", hidden, head).lse
         return lse[s] - target
 
     def lm_argmax(self, hidden, head):
         head.validate()
         if hidden.shape[0] == 0:
             return torch.empty(0, dtype=torch.long, device=hidden.device)
-        return self._dispatch("exact_lm_argmax", hidden, head.weight, **self._head_kwargs(head)).argmax
+        return self._dispatch("exact_lm_argmax", hidden, head).argmax
 
 
 class TiledScoringBackend:
@@ -763,32 +731,21 @@ class _BatchScorer:
     def _greedy(self, hidden, plan, projected):
         states, inverse = (t.to(self.device) for t in plan.lm_map)
         greedy = self.backend.greedy
-        if projected is None and (len(hidden) > self.limit or greedy.name != "torch"
-                                  or self.backend.conditional.name != "torch" or plan.full_states is not None):
-            ids = []
+        if projected is None:
             selected = hidden[states] if plan.passes else hidden
-            for part in selected.split(self.limit):
-                if greedy.name == "torch":
-                    logits = self.head.project(part)
-                    valid, tokens = _greedy(logits, self.head)
-                    self.valid.append(valid)
-                    ids.append(tokens)
-                    del logits
-                else:
-                    ids.append(greedy.lm_argmax(part, self.head))
-            best = torch.cat(ids) if len(ids) > 1 else ids[0]
+            parts = selected.split(self.limit)
         else:
-            if projected is None:
-                projected = self.head.project(hidden)
-            # Pure LM batches already contain exactly the unique states in order.
-            if not plan.passes:
-                logits = projected
-            elif plan.full_states is not None:
-                logits = projected[-len(states):]
+            logits = projected[-len(states):] if plan.full_states is not None else projected[states]
+            parts = (logits,)
+        ids = []
+        for part in parts:
+            if greedy.name == "torch":
+                valid, tokens = _greedy(self.head.project(part) if projected is None else part, self.head)
+                self.valid.append(valid)
+                ids.append(tokens)
             else:
-                logits = projected[states]
-            valid, best = _greedy(logits, self.head)
-            self.valid.append(valid)
+                ids.append(greedy.lm_argmax(part, self.head))
+        best = torch.cat(ids) if len(ids) > 1 else ids[0]
         if best.shape != states.shape:
             raise ScoringError("greedy output does not cover the planned predictor states")
         if greedy.name != "torch":
@@ -797,22 +754,24 @@ class _BatchScorer:
         self.matches.append(tokens == plan.lm_pairs[:, 1].to(self.device))
         if self.tokens is not None:
             self.tokens.append(tokens)
-        return projected
 
     def score_batch(self, hidden, plan):
         projected = None
         if plan.lm_pairs is not None:
-            if (plan.full_states is not None and len(plan.full_states) <= self.limit
-                    and self.backend.name == "torch"):
-                projected = self.head.project(hidden[plan.full_states.to(self.device)])
-            projected = self._greedy(hidden, plan, projected)
+            if plan.full_states is not None:
+                if len(plan.full_states) <= self.limit and self.backend.name == "torch":
+                    projected = self.head.project(hidden[plan.full_states.to(self.device)])
+            elif (plan.passes and len(hidden) <= self.limit
+                  and self.backend.greedy.name == self.backend.conditional.name == "torch"):
+                projected = self.head.project(hidden)
+            self._greedy(hidden, plan, projected)
         for step in plan.passes:
-            states, logits = hidden, projected if step.mode == "exact" else None
-            if step.states is not None:
-                indices = step.states.to(self.device)
-                states = hidden[indices]
-                if logits is not None:
-                    logits = logits[:len(states)] if plan.full_states is not None else logits[indices]
+            states, logits = hidden, None
+            if projected is not None and step.mode == "exact":
+                rows = slice(len(step.states)) if plan.full_states is not None else step.states.to(self.device)
+                logits = projected[rows]
+            elif step.states is not None:
+                states = hidden[step.states.to(self.device)]
             if step.chunks:
                 scores = hidden.new_empty(len(step.pairs), dtype=self.head.output_dtype)
                 for span, events, pairs, metadata in step.chunks:
