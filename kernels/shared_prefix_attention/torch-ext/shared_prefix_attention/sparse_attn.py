@@ -23,10 +23,7 @@ import torch
 
 from . import root_varlen
 from .branch_mask import (
-    DAO_FLASH_ATTENTION_PIN,
-    FA4_HUB_REV,
     FA4_VERSION,
-    KERNELS_COMMUNITY_PIN,
     _fa4_invoke,
     _validate_fa4_inputs,
     branch_mask_mod,
@@ -45,10 +42,7 @@ from .sparse_tiles import (
 )
 
 __all__ = [
-    "KERNELS_COMMUNITY_PIN",
-    "DAO_FLASH_ATTENTION_PIN",
     "FA4_VERSION",
-    "FA4_HUB_REV",
     "bind_shared_prefix_attn",
     "shared_prefix_attn_func",
     "shared_prefix_attn_varlen_func",
