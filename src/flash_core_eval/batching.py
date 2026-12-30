@@ -70,10 +70,9 @@ def batch_limits(adapter, cfg, scoring, rows, ctx, *, available_bytes=None):
             routed = cfg.routing == "by_question_type" and kind != "conditional"
             if kind == "prompt" and (cfg.strategy == "combined" or routed) and (not expanded or len(members) <= expanded):
                 longest = members[0].score_start
-            elif cfg.strategy.startswith("packed") and not routed:
-                omit = cfg.strategy == "packed-multi" and cfg.omit_suffix
-                _, physical, _, longest = _packed_cost(members, cfg.share_prefix, omit)
-                if cfg.strategy == "packed-multi" and cfg.share_prefix:
+            elif cfg.strategy == "packed-multi" and not routed:
+                _, physical, _, longest = _packed_cost(members, cfg.share_prefix, cfg.omit_suffix)
+                if cfg.share_prefix:
                     # The multi-root planner keeps a shared question indivisible.
                     longest = physical
             else:

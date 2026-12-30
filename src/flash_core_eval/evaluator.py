@@ -43,7 +43,7 @@ from .attention import (
     get_attention_backend,
 )
 from .data import PreparedDataset
-from .layout import MAX_LOGICAL_CONTEXT, MAX_ROWS_PER_FORWARD, PackedBatch, _PromptBatch, _crop_row
+from .layout import MAX_LOGICAL_CONTEXT, MAX_ROWS_PER_FORWARD, PackedBatch, _PromptBatch
 from .model import HFBackend, ModelAdapter, UnsupportedModelError
 from .scoring import (
     NativeHead,
@@ -159,8 +159,6 @@ def _score_mapping(batch):
     ids = batch.input_ids
     device = ids.device
     packed = isinstance(batch, PackedBatch)
-    prompt = isinstance(batch, _PromptBatch)
-    W = ids.shape[-1]
     row_slice: dict[int, tuple[int, int]] = {}
     packed_maps: list[torch.Tensor] = []
     target_positions: list[int] = []
@@ -173,7 +171,7 @@ def _score_mapping(batch):
             packed_maps.append(sm)
             n = sm.shape[0]
         else:
-            start = m.segment * W if prompt else r * W
+            start = m.segment * batch.width
             target_positions.extend(range(start + m.score_start, start + m.score_end))
             n = m.score_end - m.score_start
         row_slice[r] = (offset, offset + n)
@@ -181,17 +179,15 @@ def _score_mapping(batch):
     if not row_slice:
         return None
     if packed:
+        source = batch._source_rows
         score_map = torch.cat(packed_maps).to(device=device, dtype=torch.long)
         keys, target_indices = score_map[:, 0], score_map[:, 1]
     else:
+        source = batch.options if isinstance(batch, _PromptBatch) else ()
         target_indices = torch.tensor(target_positions, dtype=torch.long, device=device)
         keys = target_indices - 1
-    if prompt:
-        targets = torch.tensor([token for r in batch.options for token in r.token_ids[r.score_start:r.score_end]],
-                               dtype=torch.long, device=device)
-    elif packed and batch._source_rows:
-        targets = torch.tensor([token for r in row_slice for token in
-                                batch._source_rows[r].token_ids[batch.row_meta[r].score_start:batch.row_meta[r].score_end]],
+    if source:
+        targets = torch.tensor([token for r in source for token in r.token_ids[r.score_start:r.score_end]],
                                dtype=torch.long, device=device)
     else:
         if int(target_indices.min()) < 0 or int(target_indices.max()) >= ids.numel():
@@ -660,8 +656,7 @@ class _EvalConfig:
             raise EvaluatorError("strategy='combined' requires native attention")
         if self.scoring not in ("exact", "rank", "auto"):
             raise EvaluatorError(f"scoring must be 'exact', 'rank' or 'auto', got {self.scoring!r}")
-        for label in ("max_rows", "max_questions_per_forward", "max_batch_tokens"):
-            limit = getattr(self, label)
+        for label, limit in (("max_rows", self.max_rows), ("max_questions_per_forward", self.max_questions_per_forward)):
             if limit is not None and (type(limit) is not int or limit < 1):
                 raise EvaluatorError(f"{label} must be a positive integer")
         if isinstance(self.batch_size, dict):
@@ -731,6 +726,8 @@ def _context_bound(cfg: _EvalConfig, adapter) -> int:
     ctx = min(cfg.max_seq_len or model_cap, model_cap)
     if torch.device(cfg.device).type != "cuda":
         ctx = min(ctx, MAX_LOGICAL_CONTEXT)
+    if cfg.max_batch_tokens is not None and (type(cfg.max_batch_tokens) is not int or cfg.max_batch_tokens < 1):
+        raise EvaluatorError("max_batch_tokens must be a positive integer")
     if cfg.pack_within_context and cfg.max_batch_tokens is not None and cfg.max_batch_tokens > ctx:
         raise EvaluatorError("packing wider than the context requires CUDA and strategy='packed-multi'")
     return ctx
@@ -832,7 +829,8 @@ def _bind_plan(monitor, rows, head):
     layout = hashlib.sha256() if cfg.device_mesh.tp is not None else None
     providers = {cfg.attention_backend: monitor.attention}
     forwards, choices, lm_parts = [], [], []
-    expected = sum(r.score_end - r.score_start for r in (_crop_row(row, ctx) for row in rows))
+    # A left crop drops the entire span if the first predictor is lost.
+    expected = sum(r.score_end - r.score_start for r in rows if r.score_start > r.length - ctx)
     events = 0
     for batch in batches:
         mapping = _score_mapping(batch)
