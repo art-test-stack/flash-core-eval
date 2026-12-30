@@ -14,7 +14,7 @@ def profile(plan, device, execute):
     from flash_core_eval.scoring import _BatchScorer
     scopes = {"aten::scaled_dot_product_attention": "attention",
               "core.attention": "attention", "core.output": "output"}
-    entries = {_BatchScorer.flush_head.__code__: "core.output", _BatchScorer.score_batch.__code__: "core.output"}
+    entries = {_BatchScorer.score_batch.__code__: "core.output"}
     if not callable(plan):
         entries.update({step.attention.__code__: "core.attention" for step in plan._plan.forwards if step.attention})
     active = {}
@@ -22,8 +22,6 @@ def profile(plan, device, execute):
     def mark(frame, event, result):
         if frame.f_code in entries:
             if event == "call":
-                if frame.f_code is _BatchScorer.flush_head.__code__ and not frame.f_locals["self"].pending:
-                    return
                 scope = active[frame] = record_function(entries[frame.f_code])
                 scope.__enter__()
             elif event == "return" and frame in active:
@@ -61,7 +59,7 @@ def profile(plan, device, execute):
     if device.type == "cpu":
         return dict(operators=operators)
     events = trace.events()
-    # Attribute each launch once, including nested projection flushes.
+    # Attribute each launch once.
     times, launches = Counter(), Counter()
     covered = set()
     for event in events:

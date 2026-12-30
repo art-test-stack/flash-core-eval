@@ -534,7 +534,6 @@ class _PreparedEvaluation:
     scoring: _Scoring
     config: _EvalConfig
     attention: object
-    accumulate: bool
     forwards: list[_Forward]
     coverage: _Coverage
     mesh: _Groups
@@ -584,7 +583,7 @@ class _PreparedEvaluation:
                 raise EvaluatorError("model device or capabilities changed. Prepare the evaluation again")
             head = _native_head(adapter, self.dtype, self.scoring, self.config.scoring, self.mesh)
             scorer = _BatchScorer(head, self.scoring, limit=self.config.max_predictor_states,
-                                  accumulate=self.accumulate, return_details=return_details)
+                                  return_details=return_details)
         custom_backend = type(adapter.backend) is not HFBackend
         error = None
         with adapter.eval_mode():
@@ -610,11 +609,6 @@ class _PreparedEvaluation:
                 del out
             if error is not None:
                 raise error
-            if adapter.vocab_range is not None and scorer.pending:
-                with self.mesh.check(tp_only=True):
-                    scorer.flush_head()
-            else:
-                scorer.flush_head()
         return scorer
 
 
@@ -1086,5 +1080,5 @@ def _setup(monitor, dataset, options, auto_attention=False):
     live.tokenizer = None
     return _PreparedEvaluation(
         live, monitor.device, adapter.compute_dtype, adapter.vocab_size, scoring, copy(cfg),
-        monitor.attention, cfg.strategy == "combined" or cfg.scoring == "exact", forwards, coverage, mesh,
+        monitor.attention, forwards, coverage, mesh,
     )

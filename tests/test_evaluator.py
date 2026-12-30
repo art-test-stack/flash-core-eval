@@ -396,7 +396,10 @@ def test_mixed_batch_reuses_exact_projection_for_greedy(prepared, model, tok, mo
         return project(self, hidden, rows)
 
     monkeypatch.setattr(NativeHead, "project", recording_project)
-    result = evaluate(model, tok, prepared, return_details=True, device="cpu", strategy="ordinary", max_rows=4)
+    plan = _plan(model, tok, prepared, device="cpu", strategy="ordinary", max_rows=4)
+    result = plan.evaluate(return_details=True)
+    assert len(plan.forwards) > 1
+    assert calls == [len(step.unique) for step in plan.forwards]
     events = sum(r.score_end - r.score_start for r in prepared.rows())
     assert sum(calls) == events
     assert result.predictions[lm_row.question_id] == expected
