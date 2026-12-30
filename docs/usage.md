@@ -69,8 +69,7 @@ Set `max_batch_tokens` independently to bound padded or packed width.
 `prepare_eval()` selects attention automatically and stores the choice for each batch.
 Calling `evaluate()` without preparing first uses the same policy.
 Explicit layout settings such as `strategy="ordinary"` still select their portable implementations.
-Use the [benchmark grid](../benchmarks/configs/release.toml) to specify `attention_backend` or `routing`.
-The public method rejects those two options.
+The public method selects `attention_backend` and `routing` automatically.
 
 ## Exhaustive evaluation
 
@@ -133,8 +132,8 @@ An unset or empty value selects `~/.cache/flash-core-eval`. To reuse existing fi
 point the setting at their directory. Flash CORE Eval leaves old directories in place.
 Hugging Face and PyTorch manage their own caches independently.
 
-Run the [comparison runner](../benchmarks/README.md) with a local checkpoint,
-a pre-cleared artifact and a TOML grid. It writes one JSON record per cell.
+The [comparison runner](../benchmarks/README.md) accepts a local checkpoint or a Hub model.
+Use `--evidence results.jsonl` to resume completed configurations.
 
 ## Optional preparation settings
 
@@ -150,12 +149,11 @@ a pre-cleared artifact and a TOML grid. It writes one JSON record per cell.
 
 The model keeps its own rotary embedding implementation (RoPE). In a packed batch,
 each answer continues at the end of its prompt. The Hugging Face adapter passes
-those logical positions as `position_ids`. The GPT-Lab benchmark adapter indexes
-the model's rotary cache with them.
+those logical positions as `position_ids`.
 
-Both adapters reject unsupported RoPE configurations when binding the model.
+The adapter rejects unsupported RoPE configurations when binding the model.
 Packed preparation checks the layout, selected backend and the Hugging Face
-rotary module. On the first packed forward the adapters check that the model
+rotary module. On the first packed forward the adapter checks that the model
 passes the expected rotary inputs to each attention layer. The Hugging Face
 check requires the original position tensor and embedding objects. A model
 that copies or rewrites them needs its own adapter.
@@ -164,15 +162,6 @@ If a layer bypasses the selected attention operation, evaluation raises before
 scoring that batch. These checks are automatic and add no probe forward.
 They verify routing. A custom layer could still ignore the supplied embeddings
 internally.
-
-For GPT-Lab, use the adapter from the repository checkout.
-
-```python
-from benchmarks.gptlab import gptlab_adapter
-from flash_core_eval import FlashCoreEval
-
-evaluator = FlashCoreEval(gptlab_adapter(model, tokenizer), max_per_task=128, batch_size=96)
-```
 
 ## TorchTitan
 
@@ -308,7 +297,7 @@ The wheel includes the [shared-prefix attention code](../kernels/shared_prefix_a
 The comparison commands require the benchmark checkout.
 
 - From the checkout, install PyTorch with CUDA support, then run `python -m pip install -e '.[bench]' -r kernels/shared_prefix_attention/requirements.txt`. The run used PyTorch 2.11.0+cu128, Transformers 5.6.2 and FlashAttention 4.0.0b30.
-- Make the pinned sources and their dependencies importable in that environment. The adapters check [nanochat](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd), [LM Evaluation Harness](https://github.com/EleutherAI/lm-evaluation-harness/tree/2b2c5eab4806f2f54d4131289a6eadb01eb50d69) and [LightEval](https://github.com/huggingface/lighteval/tree/b97a6533bec22c4184b88526366fdf5d73d502c9) against source hashes.
+- Make these providers and their dependencies importable in that environment. The recorded run used [nanochat](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd), [LM Evaluation Harness](https://github.com/EleutherAI/lm-evaluation-harness/tree/2b2c5eab4806f2f54d4131289a6eadb01eb50d69) and [LightEval](https://github.com/huggingface/lighteval/tree/b97a6533bec22c4184b88526366fdf5d73d502c9).
 - By default the runner downloads the pinned [Nanbeige4-3B-Base weights and tokenizer](https://huggingface.co/Nanbeige/Nanbeige4-3B-Base/tree/8eeb73458b8e0ae66f612ef32eca7b1e47f63f47) and the stock CORE bundle. Use `--model owner/model-name` for another compatible Hugging Face model with safetensors, or `--checkpoint /path/to/model` for a local model and tokenizer directory.
 
 Run a [README comparison command](../README.md#run-the-comparison). The first run renders and tokenizes the full dataset, even for a sample, to keep the original few-shot examples. The runner caches those inputs. Automatic scoring ranks eligible single-token choices and handles samples with no such choices.
@@ -320,7 +309,7 @@ Run a [README comparison command](../README.md#run-the-comparison). The first ru
 
 The reported figures used a fixed selection to keep reserved questions out and give every framework the same inputs. That file is separate from the model. The same seed on the public population can select different questions.
 
-With the original approved files, use the [local study arguments](../benchmarks/README.md#run-a-comparison) and `benchmarks/configs/release.toml` with `--device cuda --repeats 4`. Check for 506 unique questions, 23 per task and compare the `workload` digest with the original run. The original run interleaved 19 configurations. Running four changes the spacing of measurements.
+To replay a frozen selection, pass the prepared inputs to [the Python runner](../benchmarks/README.md#compare-a-live-model). Compare the `workload` digest with the original run. The original run interleaved 19 configurations. Running four changes the spacing of measurements.
 
 ### What the numbers mean
 

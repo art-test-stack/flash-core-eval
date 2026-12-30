@@ -1,50 +1,4 @@
-"""GPT-Lab-specific glue for the C4 model adapter (benchmarks-only file).
-
-Reference: art-test-stack/gpt-lab @ 3a2b132a442c0896edd6c2f976c3ca43e885bf5c
-(inspected read-only; see src/gpt_lab/model/{gpt,layers,flash_attn,utils}.py).
-
-Verified native facts this glue relies on (confirmed in the actual source, not
-guessed from tensor rank):
-
-- Attention tensors are ``(B, T, H, D)`` -- NOT the HF registry's
-  ``(B, H, T, D)``.  ``CausalSelfAttention.forward`` builds
-  ``qkv.view(B, Tq, Hq + 2*Hk, D)`` and ``flash_attn_func`` takes/returns
-  ``(B, Tq, H, D)``.
-- RoPE (``apply_rope``, pairwise/interleaved) and Q/K normalization
-  (``self.norm(q/k)`` when ``config.norm_before_attn``) happen inside
-  ``CausalSelfAttention._prepare_qkv`` BEFORE the attention call, together
-  with the ResFormer value-embedding gate.  Substituting
-  ``attention.flash_attn.flash_attn_func`` therefore preserves native RoPE
-  and Q/K norm before kernel entry for free.
-- The normal (eval, no KV cache) path calls
-  ``flash_attn_func(q, k, v, dropout_p=..., window_size=window_size,
-  causal=True, use_packed=...)`` with ``softmax_scale=None``, i.e. the native
-  kernel default ``1/sqrt(d_head)``.  The wrapper forwards the actual supplied
-  ``softmax_scale`` when present and otherwise resolves the same default --
-  it never overrides a supplied scale.
-- Per-layer sliding windows come from ``config._window_sizes`` as
-  ``(left, right)`` tuples (``L`` = (-1, 0)); both ``validate()`` (before any
-  forward) and the wrapper normalize them to the C5 LEFT-only logical window
-  via :func:`flash_core_eval.model.normalize_window` (``right != 0`` ->
-  ``UnsupportedModelError``; ``left < 0`` -> None; else ``int(left) + 1``
-  because GPT-Lab's left distance includes its boundary key).
-  GQA is native (``n_kv_heads < n_heads``).
-- Head (``DenseTransformer._forward``): ``lm_head(x)`` over all positions when
-  ``labels`` is given, trimmed to ``logits[..., :config.vocab_size]``, then
-  ``config.softcap * tanh(logits / config.softcap)``; the labels path keeps the
-  compute/autocast dtype and computes ``loss_fn(logits.float(), labels)``,
-  while the generation path projects only the last position and upcasts to
-  fp32.  The adapter's selected head mirrors the labels path by default and
-  offers ``upcast=True`` for generation semantics.
-- The trunk below re-drives the native modules of ``DenseTransformer._forward``
-  in the exact native order (embeds -> optional bf16 cast -> input norm ->
-  per-layer ``res_h[i]*x + res_x0[i]*x0`` -> value_embeds -> DecoderLayer ->
-  final norm) so one trunk forward executes embeddings, residuals, MLP, bias
-  and tied weights natively and NEVER calls ``lm_head``.
-
-This module intentionally does not import ``gpt_lab``; detection is duck-typed
-so the file stays importable without the benchmark dependency installed.
-"""
+"""Optional live-model fixture used only by the adapter tests."""
 
 from __future__ import annotations
 
@@ -65,7 +19,7 @@ from flash_core_eval.model import (
 
 
 def is_gptlab_model(model) -> bool:
-    """Duck-typed check for a GPT-Lab DenseTransformer @ 3a2b132."""
+    """Duck-typed check for a GPT-Lab DenseTransformer."""
     cfg = getattr(model, "config", None)
     return (
         hasattr(model, "blocks")
