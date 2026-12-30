@@ -167,6 +167,8 @@ python -m benchmarks.run --full
 
 The reference Hugging Face path uses a Llama-style decoder with default RoPE, grouped-query attention and a linear vocabulary head. Packed evaluation also needs each attention layer to use the Transformers attention registry. Loading a model with `AutoModelForCausalLM` alone does not establish compatibility.
 
+For [TorchTitan](docs/usage.md#torchtitan) and [nanochat](docs/usage.md#nanochat), pass the eager model and tokenizer to the corresponding binding.
+
 For a custom PyTorch model, the experimental `ModelAdapter` takes paths relative to your eager module. Here each block calls `attention_fn` after applying RoPE. The model reads a static RoPE cache with positions along the first dimension and returns the linear head output directly from `forward()`.
 
 ```python
