@@ -213,14 +213,11 @@ def _crop_row(row: Row, max_context: int) -> Row:
 
 
 def _common_prefix_len(seqs: Sequence[Sequence[int]]) -> int:
-    if not seqs:
-        return 0
     pl = 0
     for toks in zip(*seqs):
-        if len(set(toks)) == 1:
-            pl += 1
-        else:
+        if len(set(toks)) != 1:
             break
+        pl += 1
     return pl
 
 
@@ -234,6 +231,16 @@ def _check_limits(max_rows: int, max_context: int) -> None:
         raise LayoutError(f"max_rows must be >= 1, got {max_rows}")
     if max_context < 1:
         raise LayoutError(f"max_context must be >= 1, got {max_context}")
+
+
+def _prepare_rows(rows, max_context, max_tokens=None, max_physical_tokens=None):
+    row_cap = max_context if max_tokens is None else min(max_context, max_tokens)
+    for row in rows:
+        if not isinstance(row, Row):
+            raise LayoutError(f"expected Row, got {type(row).__name__}")
+        if max_physical_tokens is not None and min(row.length, max_context) > max_physical_tokens:
+            raise LayoutError("physical token budget cannot fit the cropped input")
+        yield row.length, _crop_row(row, row_cap)
 
 
 def plan_ordinary(
@@ -259,14 +266,7 @@ def plan_ordinary(
     _check_limits(max_rows, max_context)
     if max_tokens < 1:
         raise LayoutError(f"max_tokens must be >= 1, got {max_tokens}")
-    row_cap = min(max_context, max_tokens)
-    prepped: list[tuple[int, Row]] = []
-    for r in rows:
-        if not isinstance(r, Row):
-            raise LayoutError(f"expected Row, got {type(r).__name__}")
-        if max_physical_tokens is not None and min(r.length, max_context) > max_physical_tokens:
-            raise LayoutError("physical token budget cannot fit the cropped input")
-        prepped.append((r.length, _crop_row(r, row_cap)))
+    prepped = list(_prepare_rows(rows, max_context, max_tokens, max_physical_tokens))
 
     batches: list[OrdinaryBatch] = []
     cur: list[tuple[int, Row]] = []
@@ -396,11 +396,7 @@ def pack_shared_prefix(
             f"pack_shared_prefix got {len(rows)} rows but max_rows={max_rows} "
             "(limit counts expanded options); split the question across microbatches"
         )
-    prepped: list[tuple[int, Row]] = []
-    for r in rows:
-        if not isinstance(r, Row):
-            raise LayoutError(f"expected Row, got {type(r).__name__}")
-        prepped.append((r.length, _crop_row(r, max_context)))
+    prepped = list(_prepare_rows(rows, max_context))
     return _pack_prepared(prepped, max_rows, max_context, max_width)
 
 
@@ -538,7 +534,6 @@ def plan_packed(
     max_context: int = MAX_LOGICAL_CONTEXT,
     max_width: int = 4096,
     max_tokens: int | None = None,
-    _refill: bool = False,
     _max_inputs: int | None = None, _input_limits=None,
 ) -> list[PackedBatch]:
     """Plan packed batches over all flattened rows.
@@ -549,11 +544,7 @@ def plan_packed(
     across microbatches — reassemble with :func:`question_row_index`.
     """
     _check_limits(max_rows, max_context)
-    by_q: dict[str, list[Row]] = {}
-    for r in rows:
-        if not isinstance(r, Row):
-            raise LayoutError(f"expected Row, got {type(r).__name__}")
-        by_q.setdefault(r.question_id, []).append(_crop_row(r, max_context))
+    by_q = _by_question(row for _, row in _prepare_rows(rows, max_context))
 
     batches: list[PackedBatch] = []
     pending: list[Row] = []
@@ -562,7 +553,7 @@ def plan_packed(
     for qid, group in by_q.items():
         cap = _input_limits[qid] if _input_limits else _max_inputs
         for chunk in _chunks(group, max_rows):
-            candidate = pending + list(chunk)
+            candidate = pending + chunk
             if len(candidate) <= max_rows and (
                 max_tokens is None or sum(r.length for r in candidate) <= max_tokens
             ):
@@ -579,11 +570,7 @@ def plan_packed(
                 batches.append(pending_batch)
             pending, pending_batch = [], None
             limit = cap
-            packed_chunks = _pack_chunk(list(chunk), max_rows, max_context, max_width, max_tokens, cap)
-            if _refill and len(packed_chunks) == 1 and (max_tokens is None or sum(r.length for r in chunk) <= max_tokens):
-                pending, pending_batch = list(chunk), packed_chunks[0]
-            else:
-                batches.extend(packed_chunks)
+            batches.extend(_pack_chunk(chunk, max_rows, max_context, max_width, max_tokens, cap))
     if pending_batch is not None:
         batches.append(pending_batch)
     return batches
