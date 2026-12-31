@@ -529,15 +529,10 @@ def _bind_scoring(cfg, adapter):
         if not request or request.keys() - set(_Scoring._fields):
             raise EvaluatorError("scoring_backend operations are candidate, conditional and greedy")
         names = {key: request.get(key, "torch") for key in _Scoring._fields}
-        if names["candidate"] == "triton":
-            raise EvaluatorError("Triton does not implement candidate scoring")
     else:
         names = dict.fromkeys(_Scoring._fields, request)
     if any(name not in SCORING_BACKENDS for name in names.values()):
         raise EvaluatorError(f"scoring_backend must be one of {list(SCORING_BACKENDS)}, got {request!r}")
-    if "triton" in names.values() and (adapter.compute_dtype != torch.bfloat16 or
-                                       (names["candidate"] == "triton" and cfg.scoring != "exact")):
-        raise EvaluatorError("Triton scoring requires BF16 and exact mode")
     if adapter.vocab_range is not None and any(name != "torch" for name in names.values()):
         raise EvaluatorError("vocabulary shards require Torch scoring")
     providers = {name: get_scoring_backend(name, device=adapter.device)
@@ -848,7 +843,7 @@ def _bind_plan(monitor, rows, head):
         if int(ids.min()) < 0 or int(ids.max()) >= head.vocab_size:
             raise EvaluatorError("input token outside the valid vocabulary")
         plan = _plan_scores(batch, pairs, slices, planned_rows, cfg.scoring, cfg.max_predictor_states,
-                            storage, monitor.scoring, head.vocab_size, adapter.vocab_range)
+                            storage, monitor.scoring, adapter.vocab_range)
         choices.extend(batch.row_meta[r] for step in plan.passes for r in step.rows)
         lm_parts.extend(plan.lm_parts)
         events += sum(len(step.pairs) for step in plan.passes)

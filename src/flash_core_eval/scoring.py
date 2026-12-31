@@ -370,17 +370,13 @@ class _ScorePlan(NamedTuple):
     passes: list[_ScorePass]
 
 
-def _plan_scores(batch, event_pairs, row_slice, planned_rows, scoring, limit, storage, backend, vocab, vocab_range=None):
-    def metadata(pairs, count):
+def _plan_scores(batch, event_pairs, row_slice, planned_rows, scoring, limit, storage, backend, vocab_range=None):
+    def metadata(pairs):
         if vocab_range is not None:
             events, local = _owned_targets(pairs, vocab_range)
             targets = torch.unique(local, return_inverse=True) if mode == "rank" else (local,)
             return tuple(t.to(storage) for t in (events, *targets))
         name = backend.candidate.name if mode == "rank" else backend.conditional.name
-        if name == "triton":
-            from ._tiled import prepare_targets
-            _, order, offsets = prepare_targets(pairs, count, vocab)
-            return order.to(storage), offsets.to(storage)
         if name == "cuda":
             return ()  # Already bounds-checked and densely indexed on the host.
         if name == "torch" and mode == "rank":
@@ -433,12 +429,12 @@ def _plan_scores(batch, event_pairs, row_slice, planned_rows, scoring, limit, st
                 local_pairs = pairs[events]
                 local_pairs[:, 0] -= start
                 chunks.append((slice(start, end), events.to(storage), local_pairs.to(storage),
-                               metadata(local_pairs, min(n_states-start, limit))))
+                               metadata(local_pairs)))
         indices = tuple(t.to(storage) for t in _option_indices(lengths))
         passes.append(_ScorePass(mode, pass_rows, pairs.to(storage),
                                  states.to(storage) if states is not None else None, indices,
                                  tuple(chunks),
-                                 None if chunks else metadata(pairs, n_states)))
+                                 None if chunks else metadata(pairs)))
     lm_map = full_states = None
     if lm_parts:
         lm_map = tuple(t.to(storage) for t in torch.unique(lm_pairs[:, 0], return_inverse=True))
@@ -467,7 +463,7 @@ def _option_means(event_scores, indices):
         return sums / counts  # empty option: 0/0 -> NaN
 
 
-SCORING_BACKENDS = ("torch", "cuda", "triton")
+SCORING_BACKENDS = ("torch", "cuda")
 
 
 class TorchScoringBackend:
@@ -665,37 +661,10 @@ class CudaScoringBackend:
         return self._dispatch("exact_lm_argmax", hidden, head).argmax
 
 
-class TiledScoringBackend:
-    """SM90 tiled BF16 vocabulary traversal with FP32 online normalization."""
-    name = "triton"
-
-    def __init__(self, device):
-        from importlib.metadata import version
-        if (torch.device(device or "cpu").type != "cuda" or not torch.cuda.is_available()
-                or torch.cuda.get_device_capability(device) != (9, 0)):
-            raise UnsupportedBackendError("tiled Triton scoring requires CUDA SM90")
-        from . import _tiled
-        if _tiled.triton is None or version("triton") != "3.6.0":
-            raise UnsupportedBackendError("tiled projection requires triton==3.6.0")
-
-    def event_scores(self, hidden, head, pairs, *, mode, target_plan=None):
-        from ._tiled import tiled_nll
-        if mode != "exact":
-            raise UnsupportedBackendError("tiled normalization requires exact scoring")
-        plan = (pairs, *(t.to(hidden.device) for t in target_plan)) if target_plan else None
-        return tiled_nll(hidden, head, pairs, target_plan=plan)
-
-    def lm_argmax(self, hidden, head):
-        from ._tiled import tiled_argmax
-        return tiled_argmax(hidden, head)
-
-
 def get_scoring_backend(name, *, device=None):
     """Resolve the requested provider or surface its original error."""
     if name == "torch":
         return TorchScoringBackend()
-    if name == "triton":
-        return TiledScoringBackend(device)
     if name == "cuda":
         return CudaScoringBackend(device=device)
     raise ValueError(f"unknown scoring_backend {name!r}; supported: {list(SCORING_BACKENDS)}")

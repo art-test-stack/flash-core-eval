@@ -2223,8 +2223,8 @@ def test_setup_hooks_and_chunked_greedy(prepared, model, tok):
         assert sizes == [1] * sum(map(len, result.predictions.values()))
         sizes.clear()
     assert setup == ["attention", "scoring", "batching"]
-    with pytest.raises(EvaluatorError, match="candidate"):
-        monitor.prepare_eval(prepared, scoring_backend={"candidate": "triton"})
+    with pytest.raises(EvaluatorError, match="scoring_backend.*torch.*cuda"):
+        monitor.prepare_eval(prepared, scoring_backend={"conditional": "triton"}, strict=False)
     with pytest.raises(ScoringUnsupported):
         monitor.prepare_eval(prepared, scoring_backend={"greedy": "cuda"}, strict=False)
 
@@ -2343,11 +2343,11 @@ def test_workspace_tracks_scoring_provider_and_free_memory(monkeypatch):
         return _device_budget(adapter, cfg, scoring, 128, 16, 32, 64, 2, 1, 16)
 
     limit = estimate("torch")
-    assert 128 < limit < estimate("triton")
+    assert 128 < limit < estimate("cuda")
     free //= 2
     assert estimate("torch") < limit
     cfg.attention_backend = "torch"
-    assert estimate("torch") < estimate("triton")
+    assert estimate("torch") < estimate("cuda")
 
 
 def test_aggregate_default_and_summary(prepared, model, tok, capsys):
