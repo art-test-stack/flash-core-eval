@@ -1,28 +1,13 @@
-# Local replay uses the original cap. Public runs override it with --questions or --full.
-[defaults]
+model = "Nanbeige/Nanbeige4-3B-Base"
+revision = "8eeb73458b8e0ae66f612ef32eca7b1e47f63f47"
 max_seq_len = 4096
 seed = 7
-per_task = 23
 
-[[experiments]]
-engine = "nanochat"
-batch_size = 32
+[batch_size]
+harness = 8
+lighteval = 8
+flash = 96
 
-[[experiments]]
-engine = "harness"
-batch_size = 8
-
-[[experiments]]
-engine = "lighteval"
-batch_size = 8
-
-[[experiments]]
-strategy = "packed-multi"
-attention_backend = "fa4-varlen-sparse"
-routing = "adaptive"
-batch_size = 96
+[flash]
 max_batch_tokens = 65536
-residency = "device"
-scoring = "rank"
 max_predictor_states = 1024
-return_details = true

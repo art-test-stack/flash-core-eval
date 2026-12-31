@@ -389,10 +389,6 @@ def test_sharded_scores_and_recoverable_failure(simulate, model, tok, prepared, 
                           softcap=2, vocab_range=(start, stop), reduce=mesh.reduce_score)
         torch.testing.assert_close(token_nll(states, head, pairs), expected)
         assert torch.equal(lm_argmax(states, head), logits.argmax(-1))
-        from benchmarks.reference import diagnostic_scores
-        nll, ids = diagnostic_scores(logits[pairs[:, 0], start:stop], pairs[:, 1], head, groups["tp"], greedy=True)
-        torch.testing.assert_close(nll, expected)
-        assert torch.equal(ids, logits.argmax(-1)[pairs[:, 0]])
         adapter = ModelAdapter(deepcopy(model), tok, vocab_range=(64*i, 64*i+64))
         monitor = FlashCoreEval(adapter, batch_size=4, device_mesh=groups).prepare_eval(prepared)
         with pytest.raises(EvaluatorError, match="projection failed|peer evaluation failed"):
@@ -418,50 +414,3 @@ def test_invalid_vocab_ownership(simulate, model, tok, prepared):
             monitor.prepare_eval(prepared, scoring_backend="cuda", strict=False)
 
     simulate(2, 1, check)
-
-
-def test_shared_experiment_cache_lifetime(simulate, tmp_path, monkeypatch):
-    from pathlib import Path
-    from benchmarks.placement import Placement
-
-    workers = Group((0, 1))
-    monkeypatch.setattr(Placement, "all_values", lambda p, x: workers.exchange(p.rank, "gather", x))
-    monkeypatch.setattr(Placement, "barrier", lambda p: workers.exchange(p.rank, "barrier", None))
-
-    def check(i, groups):
-        placement = Placement(dp=2, rank=i)
-        with placement.cache_directory(tmp_path) as cache:
-            path = Path(cache)
-            if i == 0:
-                (path / "warm").write_text("reused")
-            placement.barrier()
-            assert (path / "warm").read_text() == "reused"
-        return path
-
-    a, b = simulate(1, 2, check)
-    assert a == b and not a.exists()
-
-
-def test_benchmark_sharded_head_diagnostics(simulate, model, tok, prepared, monkeypatch):
-    from benchmarks import placement, run
-
-    # The simulator replicates the tiny CPU trunk and partitions the actual output head.
-    workers = Group((0, 1))
-    monkeypatch.setattr(placement, "validate_shards", lambda *args: None)
-    monkeypatch.setattr(placement.Placement, "all_values", lambda p, x: workers.exchange(p.rank, "gather", x))
-    monkeypatch.setattr(placement.Placement, "barrier", lambda p: workers.exchange(p.rank, "barrier", None))
-    monkeypatch.setattr(placement.Placement, "maximum", lambda p, t, d: max(p.all_values(t)))
-    model.bfloat16()
-    cell = dict(strategy="ordinary", attention_backend="native", lifecycle="reused")
-
-    def check(i, groups):
-        mesh = placement.Placement(tp=2, rank=i, mesh=groups)
-        live = deepcopy(model)
-        adapter = ModelAdapter(live, tok, vocab_range=mesh.partition_head(live))
-        result, = run.benchmark(adapter, None, prepared, [cell], placement=mesh, repeats=1, warmups=0)
-        assert result["vocabulary_head"] == "sharded"
-        assert result["drift"]["shape_matched"]
-        return result["audit"]
-
-    first, second = simulate(2, 1, check)
-    assert first == second

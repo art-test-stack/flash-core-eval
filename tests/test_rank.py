@@ -503,7 +503,7 @@ def test_cli_generate_validate_select(dataset_dir, emb_npz, tmp_path, capsys):
 
 def test_rank_text_from_raw_r3_inputs_preserves_scored_artifact(tmp_path, monkeypatch):
     from dataset import build as B
-    from benchmarks.fixtures import write_r3_bundle
+    from fixtures import write_r3_bundle
     bundle = B.load_bundle(write_r3_bundle(tmp_path / "bundle", 32))
     root = tmp_path / "artifact"
     try:
