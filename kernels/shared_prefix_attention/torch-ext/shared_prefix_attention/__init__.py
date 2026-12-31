@@ -1,5 +1,6 @@
 """Shared-prefix attention on contiguous unique Q/K/V with FlashAttention CuTe."""
 
+from . import _validation  # CuTe looks this up on the package after attention.py preloads it.
 from .branch_mask import build_metadata, shared_prefix_attn_fa4
 from .sparse_attn import (
     bind_shared_prefix_attn,
