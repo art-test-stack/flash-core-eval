@@ -386,15 +386,9 @@ def test_no_per_option_host_sync(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_scoring_backend_dispatch_torch_matches_s1_and_labels():
-    from flash_core_eval.scoring import (
-        SCORING_BACKENDS,
-        UnsupportedBackendError,
-        get_scoring_backend,
-    )
+    from flash_core_eval.scoring import SCORING_BACKENDS, get_scoring_backend
 
-    assert SCORING_BACKENDS == ("torch", "cuda", "triton")
-    with pytest.raises(UnsupportedBackendError, match="SM90"):
-        get_scoring_backend("triton", device="cpu")
+    assert SCORING_BACKENDS == ("torch", "cuda")
     b = get_scoring_backend("torch")
     assert b.name == "torch" and b.impl == "s1-native-head"
     head, hidden, questions = shared_state_questions(n_options=4, n_questions=2)
@@ -411,7 +405,7 @@ def test_scoring_backend_dispatch_torch_matches_s1_and_labels():
             assert torch.equal(x, y)
     # unknown backend names are rejected with the supported list (original error)
     with pytest.raises(ValueError, match="unknown scoring_backend.*torch.*cuda"):
-        get_scoring_backend("fa4")
+        get_scoring_backend("triton")
 
 
 def test_scoring_backend_cuda_routing(monkeypatch):
@@ -468,36 +462,3 @@ def test_reviewed_s2_module_integrated_matches_s1_on_identical_states():
     # elsewhere, never a silent dispatch)
     with pytest.raises(mod.UnsupportedBackendError, match="CUDA"):
         mod.candidate_scores(hidden, head.weight, states, targets, **kw)
-
-
-def test_tiled_target_index_preserves_all_events():
-    from flash_core_eval._tiled import prepare_targets
-
-    pairs = torch.tensor([[2, 128], [0, 257], [2, 0], [1, 127], [0, 1]])
-    for tiled in (False, True):
-        stored, order, offsets = prepare_targets(pairs, 3, 258, tile_owned=tiled)
-        assert offsets.tolist() == [0, 2, 3, 5]
-        assert torch.equal(stored[order][order.argsort()], pairs)
-        assert stored[order, 0].tolist() == [0, 0, 1, 2, 2]
-
-
-@pytest.mark.skipif(__import__("os").getenv("CORE_EVAL_TEST_SM90") != "1",
-                    reason="requires explicit SM90 qualification")
-@pytest.mark.parametrize("block", [16, 32, 64])
-def test_tiled_hidden_replay(block):
-    from flash_core_eval._tiled import _reduce, prepare_targets
-    from flash_core_eval.scoring import NativeHead
-
-    generator = torch.Generator(device="cuda").manual_seed(7)
-    def rand(*shape):
-        return torch.randn(shape, generator=generator, device="cuda", dtype=torch.bfloat16)
-    head = NativeHead(rand(517, 64) / 32, None, 515, compute_dtype=torch.bfloat16)
-    hidden = rand(19, 64)
-    pairs = torch.tensor([[0, 0], [0, 514], [18, 497]], device="cuda")
-    logits = torch.nn.functional.linear(hidden, head.weight[:515]).float()
-    expected = -logits.log_softmax(-1)[pairs[:, 0], pairs[:, 1]]
-    tile = (block, 32, 4)
-    torch.testing.assert_close(_reduce(hidden, head, None, tile=tile), logits.argmax(-1))
-    plan = prepare_targets(pairs, len(hidden), head.vocab_size)
-    scores = _reduce(hidden, head, pairs, tile=tile, target_plan=plan)
-    torch.testing.assert_close(scores, expected, rtol=0, atol=1e-3)
