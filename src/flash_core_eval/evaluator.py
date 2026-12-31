@@ -599,18 +599,16 @@ class _EvalConfig:
         if self.residency not in ("cpu", "device"):
             raise EvaluatorError("residency must be cpu or device")
         cuda = torch.device(self.device).type == "cuda"
-        if self.strategy == "auto":
-            if self.attention_backend in ("fa4-mask", "fa4-sparse", *FA4_VARLEN_BACKENDS, *HOPPER_BACKENDS):
-                self.strategy = "packed-multi"
-            elif self.attention_backend == "metal":
-                self.strategy = "packed"
-            elif self.attention_backend in (None, "native"):
+        if self.strategy in ("auto", None):
+            auto = self.strategy == "auto"
+            if auto and self.attention_backend in (None, "native"):
                 self.strategy = "combined"
+            elif auto and self.attention_backend == "metal":
+                self.strategy = "packed"
             else:
-                self.strategy = "ordinary"
-        elif self.strategy is None:
-            self.strategy = ("packed-multi" if self.attention_backend in (*FA4_VARLEN_BACKENDS, *HOPPER_BACKENDS)
-                             else "ordinary")
+                varlen = self.attention_backend in (*FA4_VARLEN_BACKENDS, *HOPPER_BACKENDS)
+                shared = auto and self.attention_backend in ("fa4-mask", "fa4-sparse")
+                self.strategy = "packed-multi" if varlen or shared else "ordinary"
         if self.strategy not in ("combined", "ordinary", "packed", "packed-multi"):
             raise EvaluatorError(f"unknown evaluation strategy {self.strategy!r}")
         if self.attention_backend is None:
