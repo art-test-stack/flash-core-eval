@@ -25,6 +25,7 @@ from . import root_varlen
 from .branch_mask import (
     FA4_VERSION,
     _fa4_invoke,
+    _metadata_from_layout,
     _validate_fa4_inputs,
     branch_mask_mod,
     build_metadata,
@@ -163,7 +164,7 @@ def bind_shared_prefix_attn(segments, positions, *, device, sparse=False, native
 
 
 def _bind_validated(seg, pos, device, sparse):
-    md = build_metadata(seg, pos, device=device)
+    md = _metadata_from_layout(seg, pos, device)
     device = md.seg_id.device
     sparse_configs = {}
 

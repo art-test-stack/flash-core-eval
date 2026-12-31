@@ -19,71 +19,47 @@ clear errors.
 
 from __future__ import annotations
 
-import math
+import importlib.util
 import os
+import sys
 from pathlib import Path
 
 import torch
 
 from .layout import _default_positions as _ordinary_positions, _default_segments as _ordinary_segments
 
-_INT_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_FA4_PACKAGE = f"{__package__}.shared_prefix_attention"
+_FA4_SPEC = importlib.util.find_spec(_FA4_PACKAGE)
+_FA4_GLUE_DIR = (Path(_FA4_SPEC.origin).parent if _FA4_SPEC else
+                 _REPO_ROOT / "kernels" / "shared_prefix_attention" / "torch-ext" / "shared_prefix_attention")
 
 
-def _as_int_tensor(x, name: str) -> torch.Tensor:
-    t = torch.as_tensor(x)
-    if t.dtype not in _INT_DTYPES:
-        raise ValueError(f"{name} must be an integer tensor, got dtype {t.dtype}")
-    return t.to(torch.long)
+def _load_glue_file(name, path):
+    if not path.is_file():
+        raise ImportError(f"shared-prefix attention package is absent at {path}")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+# Importing the FA4 package itself would also import the optional CuTe DSL.
+_validation = _load_glue_file(f"{_FA4_PACKAGE}._validation", _FA4_GLUE_DIR / "_validation.py")
 
 
 def _validate_layout(segments, positions, T: int, window) -> tuple[torch.Tensor, torch.Tensor]:
-    seg = _as_int_tensor(segments, "segments")
-    pos = _as_int_tensor(positions, "positions")
-    if seg.dim() != 2 or seg.shape[1] not in (3, 4):
-        raise ValueError(f"segments must have shape (S, 3 or 4) [start, end, prefix_len, optional root segment], got {tuple(seg.shape)}")
-    if pos.dim() != 1 or pos.shape[0] != T:
-        raise ValueError(f"positions must have shape ({T},), got {tuple(pos.shape)}")
+    seg, pos = _validation.layout_tensors(segments, positions, T)
     if bool((pos < 0).any()):
         raise ValueError("positions must be non-negative logical positions")
-    if window is not None and (isinstance(window, bool) or not isinstance(window, int) or window < 1):
-        raise ValueError(f"window must be None or a positive int, got {window!r}")
-
-    if T == 0:
-        return seg, pos
-    if not len(seg):
-        raise ValueError("nonempty token buffer requires segments")
-    starts, ends, pls = seg[:, 0], seg[:, 1], seg[:, 2]
-    if bool((starts < 0).any()) or bool((ends > T).any()) or bool((starts > ends).any()):
-        raise ValueError("segment [start, end) out of bounds or start > end")
-    if bool((pls < 0).any()):
-        raise ValueError("prefix_len must be >= 0")
-    if seg.shape[0] > 0:
-        if int(starts[0]) != 0 or int(ends[-1]) != T or not bool(torch.equal(starts[1:], ends[:-1])):
-            raise ValueError("segments must be an ordered partition of [0, T) with no gaps/overlaps")
-        if seg.shape[1] == 4:
-            roots = seg[:, 3]
-            has_root = roots >= 0
-            indices = torch.arange(len(seg), device=seg.device)
-            if (bool((roots < -1).any()) or bool((roots >= indices).any()) or
-                    not torch.equal(has_root, pls > 0)):
-                raise ValueError("a sharing branch must name an earlier root segment")
-            linked = roots[has_root]
-            if bool((roots[linked] != -1).any()) or not torch.equal(ends[linked] - starts[linked], pls[has_root]):
-                raise ValueError("shared root must be independent and match the branch prefix length")
-            return seg, pos
-        pl_pos = pls[pls > 0]
-        if pl_pos.numel() > 0:
-            pl = int(pl_pos[0])
-            if not bool(torch.equal(pl_pos, torch.full_like(pl_pos, pl))):
-                raise ValueError("all sharing segments must use the same prefix_len")
-            if not (int(starts[0]) == 0 and int(ends[0]) == pl and int(pls[0]) == 0):
-                raise ValueError(
-                    "the shared prefix [0, prefix_len) must be the root segment "
-                    "[0, prefix_len, 0) listed first"
-                )
-            if bool((starts[pls == pl] < pl).any()):
-                raise ValueError("sharing branch segments must start at or after the shared prefix")
+    _validation.validate_window(window)
+    if T:
+        _validation.validate_segments(seg, T)
     return seg, pos
 
 
@@ -94,7 +70,7 @@ def build_visibility(segments, positions, *, window=None) -> torch.Tensor:
     path (same segment, or inside the shared prefix of ``q``'s segment) and the
     logical causal/window condition on ``positions`` holds.
     """
-    pos = _as_int_tensor(positions, "positions")
+    pos = _validation._as_int_tensor(positions, "positions")
     if pos.dim() != 1:
         raise ValueError(f"positions must have shape (T,), got {tuple(pos.shape)}")
     T = int(pos.shape[0])
@@ -128,48 +104,10 @@ def shared_prefix_attn(
     window=None,
 ) -> torch.Tensor:
     """Shared-prefix causal attention oracle; see module docstring (C5)."""
-    for name, t in (("q", q), ("k", k), ("v", v)):
-        if not isinstance(t, torch.Tensor):
-            raise TypeError(f"{name} must be a torch.Tensor, got {type(t).__name__}")
-        if t.dim() != 3:
-            raise ValueError(
-                f"{name} must be 3D (T, H, D) on the single contiguous T axis "
-                f"(no batch dim), got shape {tuple(t.shape)}"
-            )
-        if not t.is_floating_point():
-            raise TypeError(f"{name} must have a floating dtype, got {t.dtype}")
-    T, Hq, D = q.shape
-    if k.shape[0] != T or v.shape[0] != T:
-        raise ValueError(f"q/k/v must share the same T, got {q.shape[0]}, {k.shape[0]}, {v.shape[0]}")
-    if k.shape[2] != D or v.shape[2] != D:
-        raise ValueError(f"head dim mismatch: q D={D}, k D={k.shape[2]}, v D={v.shape[2]}")
+    T, Hq, D = _validation.validate_qkv(q, k, v)
     Hkv = k.shape[1]
-    if v.shape[1] != Hkv:
-        raise ValueError(f"k and v must have the same head count, got {Hkv} and {v.shape[1]}")
-    if Hkv < 1 or Hq % Hkv != 0:
-        raise ValueError(f"GQA head mapping requires Hq % Hkv == 0, got Hq={Hq}, Hkv={Hkv}")
-    if q.dtype != k.dtype or q.dtype != v.dtype:
-        raise ValueError(f"q/k/v dtypes must match, got {q.dtype}, {k.dtype}, {v.dtype}")
-    if q.device != k.device or q.device != v.device:
-        raise ValueError(f"q/k/v must be on the same device, got {q.device}, {k.device}, {v.device}")
-
-    if scale is None:
-        scale = 1.0 / math.sqrt(D)
-    elif isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0:
-        raise ValueError(f"scale must be a positive finite number, got {scale!r}")
-    else:
-        scale = float(scale)
-    if softcap is not None:
-        if (
-            isinstance(softcap, bool)
-            or not isinstance(softcap, (int, float))
-            or not math.isfinite(softcap)
-            or softcap <= 0
-        ):
-            raise ValueError(f"softcap must be a positive finite number, got {softcap!r}")
-        softcap = float(softcap)
-    if window is not None and (isinstance(window, bool) or not isinstance(window, int) or window < 1):
-        raise ValueError(f"window must be None or a positive int, got {window!r}")
+    scale, softcap = _validation.validate_scale_softcap(scale, softcap, D)
+    _validation.validate_window(window)
 
     if T == 0:
         return q.clone()
@@ -207,7 +145,6 @@ FA4_VARLEN_BACKENDS = ("fa4-varlen-mask", "fa4-varlen-sparse")
 HOPPER_BACKENDS = ("fa3-varlen", "fa4-varlen", "direct-fa3")
 ATTENTION_BACKENDS = ("torch", "native", "metal", "fa4-mask", "fa4-sparse", *FA4_VARLEN_BACKENDS, *HOPPER_BACKENDS)
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 _METAL_DEV_BINDING = _REPO_ROOT / "kernels" / "shared_prefix_attn" / "metal" / "metal_attn.py"
 
 _METAL_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
@@ -233,6 +170,18 @@ class _StatelessBackend:
     def op_for_batch(self, **_kw):
         # resolved at call time so tests can monkeypatch the module-level oracle
         return shared_prefix_attn if self.name == "torch" else None
+
+
+def _check_bound_layout(backend, segments, positions, seg_cpu, pos_cpu):
+    """Compare host metadata only, avoiding a device synchronization on every layer."""
+    if segments is not None:
+        s = torch.as_tensor(segments)
+        if s.device.type == "cpu" and not torch.equal(s.to(torch.long), seg_cpu):
+            raise ValueError(f"{backend} op: segments differ from the metadata this op was built for")
+    if positions is not None:
+        p = torch.as_tensor(positions)
+        if p.device.type == "cpu" and not torch.equal(p.reshape(-1).to(torch.long), pos_cpu):
+            raise ValueError(f"{backend} op: positions differ from the metadata this op was built for")
 
 
 class MetalAttentionBackend:
@@ -296,8 +245,6 @@ class MetalAttentionBackend:
                 f"the K4a dev binding {_METAL_DEV_BINDING} is not present in this checkout; "
                 "set CORE_EVAL_LOCAL_KERNELS to a locally built kernel-builder artifact"
             )
-        import importlib.util
-
         # cache the dev-binding module per (path, mtime) so the compiled shader
         # library is loaded once per process, not once per backend instance
         key = (str(_METAL_DEV_BINDING), _METAL_DEV_BINDING.stat().st_mtime_ns)
@@ -370,26 +317,12 @@ class MetalAttentionBackend:
                 segments, positions, T, dev, self.allow_jit)
 
         def op(q, k, v, *, segments, positions, scale, softcap=None, window=None):
-            # cheap host-side consistency check (the adapter hands the same
-            # batch metadata to every layer; device-side compare would sync)
-            if segments is not None:
-                s = torch.as_tensor(segments)
-                if s.device.type == "cpu" and not torch.equal(s.to(torch.long), seg_cpu):
-                    raise ValueError(
-                        "metal op: segments differ from the metadata this op was built for"
-                    )
-            if positions is not None:
-                p = torch.as_tensor(positions)
-                if p.device.type == "cpu" and not torch.equal(p.reshape(-1).to(torch.long), pos_cpu):
-                    raise ValueError(
-                        "metal op: positions differ from the metadata this op was built for"
-                    )
+            _check_bound_layout("metal", segments, positions, seg_cpu, pos_cpu)
             return dispatch(q, k, v, scale=scale, softcap=softcap, window=window)
 
         return op
 
 
-_FA4_GLUE_DIR = _REPO_ROOT / "kernels" / "shared_prefix_attention" / "torch-ext" / "shared_prefix_attention"
 _FA4_DTYPES = (torch.bfloat16, torch.float16)  # matches _FA4_DTYPES in the K1 glue
 _FA4_ENTRY_NAMES = {
     **dict.fromkeys(FA4_VARLEN_BACKENDS, "bind_shared_prefix_attn"),
@@ -423,25 +356,10 @@ def _fa4_device_gate(dev: torch.device) -> None:
 
 def _import_fa4_glue():
     """Use the packaged implementation, or its source directory in a bare checkout."""
-    import importlib.util
-    import sys
-
-    name = f"{__package__}.shared_prefix_attention"
-    if importlib.util.find_spec(name) is not None:
-        from .shared_prefix_attention import branch_mask, sparse_attn
-        return branch_mask, sparse_attn
-    init = _FA4_GLUE_DIR / "__init__.py"
-    if not init.is_file():
-        raise ImportError(f"shared-prefix attention package is absent at {init}")
-    spec = importlib.util.spec_from_file_location(name, init)
-    package = importlib.util.module_from_spec(spec)
-    sys.modules[name] = package
-    try:
-        spec.loader.exec_module(package)
-    except Exception:
-        sys.modules.pop(name, None)
-        raise
-    return package.branch_mask, package.sparse_attn
+    if importlib.util.find_spec(_FA4_PACKAGE) is None:
+        _load_glue_file(_FA4_PACKAGE, _FA4_GLUE_DIR / "__init__.py")
+    from .shared_prefix_attention import branch_mask, sparse_attn
+    return branch_mask, sparse_attn
 
 
 def _fa4_resolve_on_artifact(pkg, entry_name: str):
@@ -672,20 +590,7 @@ class FA4AttentionBackend:
         sparse_cache: dict = {}  # (head_dim, window) -> device sparse tile metadata, per batch
 
         def op(q, k, v, *, segments, positions, scale, softcap=None, window=None):
-            # cheap host-side consistency check (the adapter hands the same
-            # batch metadata to every layer; device-side compare would sync)
-            if segments is not None:
-                s = torch.as_tensor(segments)
-                if s.device.type == "cpu" and not torch.equal(s.to(torch.long), seg_cpu):
-                    raise ValueError(
-                        "fa4 op: segments differ from the metadata this op was built for"
-                    )
-            if positions is not None:
-                p = torch.as_tensor(positions)
-                if p.device.type == "cpu" and not torch.equal(p.reshape(-1).to(torch.long), pos_cpu):
-                    raise ValueError(
-                        "fa4 op: positions differ from the metadata this op was built for"
-                    )
+            _check_bound_layout("fa4", segments, positions, seg_cpu, pos_cpu)
             kwargs = {}
             if mask_md is not None:
                 kwargs["mask_metadata" if self.name == "fa4-sparse" else "metadata"] = mask_md

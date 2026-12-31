@@ -401,6 +401,18 @@ def test_rejects_bad_qkv_and_layer_config():
         shared_prefix_attn_fa4(q, k, v, segments=seg, positions=pos, window=0)
 
 
+def test_cute_can_resolve_branch_mask_validation():
+    # CuTe replays "from . import _validation" via the parent package.
+    assert package._validation is bm_module._validation
+    if bm_module._HAVE_FA4_DSL:
+        from cutlass.base_dsl.ast_preprocessor import DSLPreprocessor
+
+        preprocessor = DSLPreprocessor(["cutlass"])
+        scope = {}
+        preprocessor.exec_imports(preprocessor._get_module_imports(branch_mask_mod), scope)
+        assert scope["_validation"] is bm_module._validation
+
+
 def test_fa4_entry_requires_cuda_and_install():
     # On this CPU-only box the FA4 entry must reject explicitly (no fake path).
     T, Hq, Hkv, D = 5, 2, 1, 64
