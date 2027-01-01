@@ -9,12 +9,12 @@ description = "Fast, numerically faithful CORE evaluation for in-memory LLMs (Ap
 readme = {text = """
 # Flash CORE Eval
 
-Run CORE on your live model during pretraining. This example assumes direct Hugging Face head logits.
+Run CORE on your live model during pretraining. This example assumes direct Hugging Face head logits and standard causal attention.
 
 ```python
 from flash_core_eval import FlashCoreEval, ModelAdapter
 
-adapter = ModelAdapter(model, tokenizer, project="head")
+adapter = ModelAdapter(model, tokenizer, attention="standard", project="head")
 evaluator = FlashCoreEval(adapter, max_per_task=128, batch_size=96)
 evaluator.evaluate().print_summary()
 ```

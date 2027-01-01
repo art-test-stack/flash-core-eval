@@ -117,7 +117,7 @@ import os
 from flash_core_eval import FlashCoreEval, ModelAdapter
 
 os.environ["CORE_EVAL_LOCAL_KERNELS"] = "artifacts/shared-prefix-attention"
-adapter = ModelAdapter(model, tokenizer, project="head")
+adapter = ModelAdapter(model, tokenizer, attention="standard", project="head")
 evaluator = FlashCoreEval(adapter, device="cuda", batch_size=64, max_seq_len=2048)
 evaluator.prepare_eval(
     prepared, scoring="exact", max_rows=64, max_batch_tokens=8192,

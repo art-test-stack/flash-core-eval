@@ -1584,7 +1584,7 @@ def test_model_rank_text_digest_bound_to_manifest_and_prepared_routes(rank_artif
     from fixtures import make_tiny_model
     from flash_core_eval import FlashCoreEval, ModelAdapter
     model = make_tiny_model(1234, 128, 32, 2, 2, 2, 16, 64)
-    adapter = ModelAdapter(model, tok, project="head")
+    adapter = ModelAdapter(model, tok, attention="standard", project="head")
     for source in ((rank_artifact, "full"), ready):
         result = FlashCoreEval(adapter, batch_size=4).prepare_eval(source, ranks=path, stratified_cap=2).evaluate()
         assert result.selection == "stratified"
@@ -1675,7 +1675,7 @@ def test_real_hf_split_special_tokens_invalidates_cache(tmp_path):
             equivalent = copy.deepcopy(tokenizer)
             equivalent.name_or_path = "cosmetic-copy"
             equivalent("ctx", padding="max_length", truncation=True, max_length=10)
-            adapter = ModelAdapter(model, WrappedTokenizer(equivalent), project="head")
+            adapter = ModelAdapter(model, WrappedTokenizer(equivalent), attention="standard", project="head")
             assert FlashCoreEval(adapter, batch_size=4).prepare_eval(prepared).evaluate().counts.questions_evaluated == 1
             for change in ("split", "backend", "eos", "pad"):
                 changed = copy.deepcopy(tokenizer)
@@ -1688,7 +1688,7 @@ def test_real_hf_split_special_tokens_invalidates_cache(tmp_path):
                 handle = model.model.register_forward_pre_hook(lambda *_: pytest.fail("encoding conflict reached forward"))
                 try:
                     with pytest.raises(EvaluatorError, match="encoding"):
-                        adapter = ModelAdapter(model, changed, project="head")
+                        adapter = ModelAdapter(model, changed, attention="standard", project="head")
                         FlashCoreEval(adapter, batch_size=4).prepare_eval(prepared).evaluate()
                 finally:
                     handle.remove()
@@ -1696,7 +1696,7 @@ def test_real_hf_split_special_tokens_invalidates_cache(tmp_path):
             tokenizer.split_special_tokens = not split
             try:
                 with pytest.raises(EvaluatorError, match="encoding"):
-                    adapter = ModelAdapter(model, tokenizer, project="head")
+                    adapter = ModelAdapter(model, tokenizer, attention="standard", project="head")
                     FlashCoreEval(adapter, batch_size=4).prepare_eval(prepared).evaluate()
             finally:
                 tokenizer.split_special_tokens = split

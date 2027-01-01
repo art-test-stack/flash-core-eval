@@ -32,7 +32,8 @@ class UnsupportedModelError(ValueError):
 
 
 _PROJECT_REQUIRED = (
-    'For direct HF logits use FlashCoreEval(ModelAdapter(model, tokenizer, project="head"), batch_size=128). '
+    'For direct HF logits and compatible causal attention use '
+    'FlashCoreEval(ModelAdapter(model, tokenizer, project="head", attention="standard"), batch_size=128). '
     'For transformed logits supply a project(head, hidden) callable.'
 )
 
@@ -104,7 +105,7 @@ class Capabilities:
     rope_type: str                # "default" (the only supported rope variant)
     native_scale: Optional[float]  # attention scale explicitly supplied by the model; None -> native kernel default 1/sqrt(d_head)
     logits_softcap: Optional[float]    # final-logit softcap applied by native head postprocessing
-    attention_softcap: Optional[float]  # softcap inside attention; None -> native attention has none
+    attention_softcap: Optional[float]  # optional metadata, actual attention arguments govern dispatch
     sliding_window: bool          # model uses per-layer sliding windows
     gqa: bool                     # grouped-query attention (n_kv_heads < n_heads)
     qk_norm: bool                 # Q/K normalization applied before attention kernel entry
@@ -165,13 +166,16 @@ class ModelBackend(Protocol):
 
 # HF attention overrides temporarily modify shared registries.
 _inference_lock = threading.RLock()
+_active_override = None
 
 
 class ModelAdapter:
     """Wrap a live causal LM, or specify attention, positions and output by name.
 
     Pass an unbound path specification to FlashCoreEval(model, tokenizer, batch_size=4, adapter=...).
-    For HF, declare project="head" only if the live head returns the native logits directly.
+    For HF, attention="standard" permits causal substitution and attention="native"
+    requires independent paths through the original decoder attention.
+    Declare project="head" only if the live head returns the native logits directly.
     Otherwise project(head, hidden) must reproduce all output operations independently
     for each selected row of (N, width), returning (N, vocab) logits.
     """
@@ -182,7 +186,7 @@ class ModelAdapter:
                  positions: str | None = None,
                  project: Literal["head"] | Callable[[torch.nn.Module, torch.Tensor], torch.Tensor] | None = None,
                  **options):
-        if attention is not None or rope is not None or positions is not None or options:
+        if (model is None and attention is not None) or rope is not None or positions is not None or options:
             from ._custom import CustomBackend
             if model is not None or tokenizer is not None or backend is not None or trunk is not None:
                 raise TypeError("pass custom paths alone via FlashCoreEval(..., adapter=ModelAdapter(...))")
@@ -194,9 +198,9 @@ class ModelAdapter:
         elif backend is None:
             if isinstance(model, torch.nn.parallel.DistributedDataParallel):
                 model = model.module
-            backend = hf_backend(model, project=project)
-        elif project is not None:
-            raise TypeError("an explicit backend owns its projection")
+            backend = hf_backend(model, project=project, attention=attention)
+        elif project is not None or attention is not None:
+            raise TypeError("an explicit backend owns its projection and attention")
         self.model = model
         self.tokenizer = tokenizer
         self.backend = backend
@@ -338,6 +342,8 @@ class ModelAdapter:
     def eval_mode(self):
         """Temporarily evaluate while preserving every module's training flag."""
         with _inference_lock:
+            if _active_override is not None and _active_override is not self:
+                raise UnsupportedModelError("attention substitution requires exclusive execution")
             if self._evaluating:
                 yield
                 return
@@ -361,12 +367,19 @@ class ModelAdapter:
         """
         if not callable(op):
             raise TypeError("attention op must be callable with the C5 signature")
+        global _active_override
         with self.eval_mode():
-            handle = self.backend.install_attention(self.model, op, segments, positions)
+            if _active_override is not None:
+                raise UnsupportedModelError("nested attention overrides are unsupported")
+            _active_override = self
             try:
-                yield self
+                handle = self.backend.install_attention(self.model, op, segments, positions)
+                try:
+                    yield self
+                finally:
+                    self.backend.restore_attention(self.model, handle)
             finally:
-                self.backend.restore_attention(self.model, handle)
+                _active_override = None
 
     # ------------------------------------------------------------------ #
     # forwards                                                            #
@@ -421,13 +434,13 @@ class ModelAdapter:
 # ---------------------------------------------------------------------- #
 
 
-def hf_backend(model, *, project) -> ModelBackend:
+def hf_backend(model, *, project, attention) -> ModelBackend:
     """Return the built-in HF backend if `model` looks like a HF ForCausalLM."""
     cfg = getattr(model, "config", None)
     if (hasattr(model, "model") and hasattr(model, "lm_head")
             and cfg is not None and hasattr(cfg, "_attn_implementation")
             and hasattr(model.model, "layers")):
-        return HFBackend(project=project)
+        return HFBackend(project=project, attention=attention)
     raise UnsupportedModelError(
         "model is not HF-style (needs .model/.lm_head/.config._attn_implementation); "
         "supply a ModelAdapter with custom paths or an explicit backend")
@@ -458,9 +471,9 @@ def validate_rope(cfg):
 
 
 class HFBackend:
-    """Backend for HF causal LMs (verified against transformers 5.27).
+    """Backend for declared causal HF decoders.
 
-    Supported metadata (anything else is rejected in validate()):
+    Requirements for attention substitution:
     - native SDPA, eager or an already configured BF16 CUDA FlashAttention 3/4.
       Substituted eager requires registry dispatch (verified with Transformers 5.6.2).
       Older Llama eager implementations that bypass the registry are rejected
@@ -471,17 +484,21 @@ class HFBackend:
     - optional GQA, per-layer sliding windows (window=(left, 0)), Q/K norm
       modules when present (applied natively before the registry call);
     - declared output projection;
-    - attention softcap is rejected for sdpa (the native
-      registry raises for it) and passed through for eager;
+    - a live attention softcap is incompatible with SDPA substitution;
     - the attention scale actually supplied by each module (`scaling` kwarg,
       e.g. head_dim**-0.5) is forwarded to the injected op, never overridden.
     """
 
     attn_layout = "BHTD"  # HF registry: inputs (B,H,T,D), outputs (B,T,H,D)
 
-    def __init__(self, *, project):
+    def __init__(self, *, project, attention):
         if not callable(project) and project != "head":
             raise UnsupportedModelError(_PROJECT_REQUIRED)
+        if attention not in ("standard", "native"):
+            raise UnsupportedModelError(
+                'declare attention="standard" for compatible causal substitution or attention="native" '
+                'to keep the decoder’s own causal attention')
+        self.attention_mode = attention
         self.project = project if callable(project) else None
 
     def supports_linear_projection(self, model):
@@ -506,10 +523,8 @@ class HFBackend:
         if self.project is None and (getattr(cfg, "final_logit_softcapping", None) is not None or
                                      getattr(cfg, "logits_softcap", None) is not None):
             raise UnsupportedModelError("output softcap metadata requires an explicit project(head, hidden)")
-        attn_softcap = getattr(cfg, "attn_softcap", None)
-        if attn_softcap is not None and impl == "sdpa":
-            raise UnsupportedModelError(
-                f"attn_softcap={attn_softcap} with sdpa attention is rejected (native sdpa raises for softcap)")
+        if getattr(cfg, "is_causal", True) is False or getattr(cfg, "use_bidirectional_attention", False):
+            raise UnsupportedModelError("CORE requires causal, prefix-stable model outputs")
         if not hasattr(model.lm_head, "weight"):
             raise UnsupportedModelError("lm_head without weight rejected")
         if int(cfg.max_position_embeddings) < 1:
@@ -616,7 +631,9 @@ class HFBackend:
             raise UnsupportedModelError("HF packed RoPE did not reach every attention layer")
 
     def install_attention(self, model, op: AttentionOp, segments, positions):
-        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS  # lazy: bench-only dep
+        if self.attention_mode == "native":
+            raise UnsupportedModelError('attention="native" does not allow attention overrides')
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
         try:
             from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
         except ImportError:
@@ -640,9 +657,28 @@ class HFBackend:
         pos_cpu = positions.reshape(-1).cpu() if positions is not None else None
         default_cache: dict = {}
 
-        def wrapper(module, q, k, v, attention_mask=None, dropout=0.0, scaling=None, is_causal=None, **kwargs):
+        def skip_mask(attention_mask=None, config=None, use_vmap=False, **kwargs):
+            # HF may also compose private restrictions before this boundary.
+            if config is not None and config is not model.config:
+                raise UnsupportedModelError("HF attention substitution requires exclusive execution")
+            if (attention_mask is not None or use_vmap or kwargs.get("is_causal") is False
+                    or any(kwargs.get(k) is not None for k in ("or_mask_function", "and_mask_function", "block_sequence_ids"))):
+                raise UnsupportedModelError('custom HF masks require compatible causal attention="native"')
+
+        def wrapper(module, q, k, v, attention_mask=None, dropout=0.0, scaling=None, is_causal=None,
+                    softcap=None, position_ids=None, use_cache=False, output_attentions=False, **kwargs):
             # Native HF registry layout: q (B,Hq,T,D), k/v (B,Hkv,T,D); return (B,T,Hq,D).
-            del attention_mask, is_causal  # visibility comes from segments/positions via the op
+            if len(intercepted) >= len(expected) or module is not expected[len(intercepted)]:
+                raise UnsupportedModelError("HF attention override must intercept every layer exactly once in order")
+            if attention_mask is not None or dropout or use_cache or output_attentions:
+                raise UnsupportedModelError("unsupported residual HF mask, dropout, cache or attention output")
+            if is_causal is False or (is_causal is None and getattr(module, "is_causal", True) is False):
+                raise UnsupportedModelError("cannot replace noncausal attention")
+            if key == "sdpa" and softcap is not None:
+                raise UnsupportedModelError('SDPA softcap substitution is unsafe. Use attention="native"')
+            window = self._window_for(module)
+            if kwargs.pop("sliding_window", window) != window or kwargs:
+                raise UnsupportedModelError(f"unsupported HF attention arguments or window: {tuple(kwargs)}")
             B, Hq, T, D = q.shape
             Hkv = k.shape[1]
             qf = q.transpose(1, 2).reshape(B * T, Hq, D)
@@ -658,8 +694,6 @@ class HFBackend:
             seg, pos = default_cache[B, T]
             # actual supplied scale; None -> native kernel default 1/sqrt(d_head). Never overridden.
             scale = scaling if scaling is not None else 1.0 / math.sqrt(D)
-            window = self._window_for(module)
-            softcap = kwargs.get("softcap", None)
             out = op(qf, kf, vf, segments=seg, positions=pos, scale=scale, softcap=softcap, window=window)
             intercepted.append(module)
             return out.reshape(B, T, Hq, D), None  # registry returns (B,T,H,D)
@@ -671,10 +705,15 @@ class HFBackend:
                 raise UnsupportedModelError("HF attention override did not intercept every layer exactly once")
 
         hook = model.model.register_forward_hook(verify_interception, always_call=True)
-        reg[key] = wrapper  # instance-local mapping only; global registry untouched
-        if ALL_MASK_ATTENTION_FUNCTIONS is not None:
-            ALL_MASK_ATTENTION_FUNCTIONS[key] = lambda **kwargs: None
-        return (saved, key, hook)
+        handle = saved, key, hook
+        try:
+            reg[key] = wrapper
+            if ALL_MASK_ATTENTION_FUNCTIONS is not None:
+                ALL_MASK_ATTENTION_FUNCTIONS[key] = skip_mask
+            return handle
+        except BaseException:
+            self.restore_attention(model, handle)
+            raise
 
     def restore_attention(self, model, handle) -> None:
         saved, key, hook = handle

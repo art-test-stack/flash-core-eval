@@ -2,7 +2,7 @@
 
 ## Output projection
 
-Hugging Face models require an explicit projection. Replace the old two-argument
+Hugging Face models require explicit projection and [attention](#attention-and-rotary-positions) declarations. Replace the old two-argument
 binding with a bound adapter. Choose one declaration to match the outer model's
 actual forward, including its operations after `lm_head`.
 
@@ -10,11 +10,11 @@ actual forward, including its operations after `lm_head`.
 from flash_core_eval import FlashCoreEval, ModelAdapter
 
 # Direct head output
-adapter = ModelAdapter(model, tokenizer, project="head")
+adapter = ModelAdapter(model, tokenizer, attention="standard", project="head")
 evaluator = FlashCoreEval(adapter, batch_size=128)
 
 # For a different model whose forward multiplies by a live scale
-scaled = ModelAdapter(model, tokenizer, project=lambda head, h: head(h) * model.logit_scale)
+scaled = ModelAdapter(model, tokenizer, attention="native", project=lambda head, h: head(h) * model.logit_scale)
 ```
 
 `project="head"` declares that the head itself produces the final logits.
@@ -52,7 +52,7 @@ shape. The TorchTitan and nanochat bindings already declare their outputs.
 ```python
 from flash_core_eval import FlashCoreEval, ModelAdapter
 
-adapter = ModelAdapter(model, tokenizer, project="head")
+adapter = ModelAdapter(model, tokenizer, attention="standard", project="head")
 evaluator = FlashCoreEval(
     adapter,
     device=device,                # Optional, defaults to the model device.
@@ -132,6 +132,7 @@ training plan. A capped training artifact cannot supply the full population.
 ## Device and parallel training
 
 An explicit `device` must match the model. The evaluator never moves it.
+For integrations that permit attention substitution, automatic planning follows the device.
 - On SM90 with BF16 and a known head dimension supported by FA4, the evaluator
   uses sparse FA4 for batches with nonempty answer branches and causal
   variable-length FA4 otherwise.
@@ -159,7 +160,7 @@ head storing the contiguous global vocabulary interval `[start, stop)`, use
 ```python
 from flash_core_eval import FlashCoreEval, ModelAdapter
 
-adapter = ModelAdapter(model, tokenizer, project="head", vocab_range=(start, stop))
+adapter = ModelAdapter(model, tokenizer, attention="standard", project="head", vocab_range=(start, stop))
 evaluator = FlashCoreEval(adapter, batch_size=96, device=device, device_mesh=training_mesh)
 result = evaluator.evaluate()
 result.print_summary()
@@ -193,6 +194,51 @@ Use `--evidence results.jsonl` to resume completed configurations.
   Greedy LM evaluation uses the highest logit without normalization.
 
 ## Attention and rotary positions
+
+For Hugging Face decoders choose one mode independently of output projection.
+All workers need equivalent declarations. Both modes require causal, prefix-stable
+outputs. Right padding, dropping an unused suffix and batching unrelated examples
+must leave scored positions independent. Bidirectional prefixes and noncausal
+models violate these requirements even with native attention.
+
+- `attention="standard"` permits replacing attention after the model computes
+  Q, K, V and rotary embeddings. Each query sees its own causal path including
+  shared ancestors, excluding sibling branches and other questions. A window
+  of width W includes the current query and up to W−1 predecessors. GQA,
+  per-layer scales and supported windows are preserved. Ordinary causal and
+  window mask generation is suppressed to avoid dense masks.
+- `attention="native"` keeps the decoder's attention on independent rows,
+  including compatible prompt sharing for single-token choices. Use it for
+  decoder-owned causal restrictions or key biases. It disables automatic
+  substitution on every device, including full evaluation. Forced replacement
+  and packed layouts are incompatible. The projection declaration still applies.
+
+Observable residual masks, additive biases, noncausal calls and unsupported
+arguments block substitution. A hand-built mask can be opaque even if it is
+redundantly causal. Transformers 5.15.1 SDPA ignores a supplied attention
+softcap, so substitution rejects that call. Verified eager attention can apply
+the cap before softmax. Output softcaps belong in the projection callback.
+
+The caller must check the actual native computation. Private mask construction
+can hide restrictions before interception. For example, Transformers 5.15.1
+folds `block_sequence_ids` into a mask function whose registry flags can match
+ordinary packing. Such bidirectional overlays are unsupported in both modes.
+The model must consume supplied
+logical positions on every layer and use the declared scale and window.
+Compare native and packed outputs for your model before relying on substitution.
+
+### Exclusive execution
+
+Pause training, other evaluations and mutations of the live model during
+evaluation. During HF substitution, also pause unrelated Transformers forwards
+in the process. The attention and mask registries are shared. The evaluator
+lock only serializes cooperating calls. It cannot isolate arbitrary forwards.
+Use separate processes if overlap is necessary. Internal evaluation scopes may
+nest, independent evaluations and nested overrides are unsupported. Evaluator
+changes unwind on errors, including partial setup. The model owns side effects
+such as counters and buffer writes. Use evaluation-safe hooks and forwards.
+
+### Logical positions
 
 The model keeps its own rotary embedding implementation (RoPE). In a packed batch,
 each answer continues at the end of its prompt. The Hugging Face adapter passes
@@ -345,7 +391,7 @@ The comparison commands require the benchmark checkout.
 
 - From the checkout, install PyTorch with CUDA support, then run `python -m pip install -e '.[bench]' -r kernels/shared_prefix_attention/requirements.txt`. The run used PyTorch 2.11.0+cu128, Transformers 5.6.2 and FlashAttention 4.0.0b30.
 - Make these providers and their dependencies importable in that environment. The recorded run used [nanochat](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd), [LM Evaluation Harness](https://github.com/EleutherAI/lm-evaluation-harness/tree/2b2c5eab4806f2f54d4131289a6eadb01eb50d69) and [LightEval](https://github.com/huggingface/lighteval/tree/b97a6533bec22c4184b88526366fdf5d73d502c9).
-- By default the runner downloads the pinned [Nanbeige4-3B-Base weights and tokenizer](https://huggingface.co/Nanbeige/Nanbeige4-3B-Base/tree/8eeb73458b8e0ae66f612ef32eca7b1e47f63f47) and the stock CORE bundle. The preset declares direct head output. For another direct-head model, use `--model owner/model-name --project head` or `--checkpoint /path/to/model --project head`. For transformed logits pass a bound adapter to the [Python runner](../benchmarks/README.md#compare-a-live-model).
+- By default the runner downloads the pinned [Nanbeige4-3B-Base weights and tokenizer](https://huggingface.co/Nanbeige/Nanbeige4-3B-Base/tree/8eeb73458b8e0ae66f612ef32eca7b1e47f63f47) and the stock CORE bundle. The preset declares direct head output and standard causal attention. For another direct-head model, use `--model owner/model-name --project head --attention standard` or `--checkpoint /path/to/model --project head --attention standard`. Use `--attention native` to preserve the decoder attention. For transformed logits pass a bound adapter to the [Python runner](../benchmarks/README.md#compare-a-live-model).
 
 Run a [README comparison command](../README.md#run-the-comparison). The first run renders and tokenizes the full dataset, even for a sample, to keep the original few-shot examples. The runner caches those inputs. Automatic scoring ranks eligible single-token choices and handles samples with no such choices.
 
@@ -407,7 +453,7 @@ The backend selects the packed layout automatically.
 ```python
 from flash_core_eval import FlashCoreEval, ModelAdapter
 
-adapter = ModelAdapter(model, tokenizer, project="head")
+adapter = ModelAdapter(model, tokenizer, attention="standard", project="head")
 evaluator = FlashCoreEval(adapter, max_per_task=128, batch_size=96)
 evaluator.prepare_eval()
 
@@ -423,7 +469,7 @@ forward and output projection, and returned individual answers. These are
 benchmark choices. BF16 itself requires none of them.
 
 ```python
-adapter = ModelAdapter(model, tokenizer, project="head")
+adapter = ModelAdapter(model, tokenizer, attention="standard", project="head")
 evaluator = FlashCoreEval(adapter, max_per_task=128, max_seq_len=4096, batch_size=96)
 evaluator.prepare_eval(
     residency="device",
