@@ -36,12 +36,16 @@ class GPTLabBackend:
     """C4 backend for GPT-Lab DenseTransformer (attn layout (B,T,H,D))."""
 
     attn_layout = "BTHD"
-    def __init__(self, model):
+
+    def __init__(self):
         self._intercepted = None
         self._rope_checked = False
         self._packed = False
-        # Trust only the native projection type, never arbitrary replacement subclasses.
-        self.linear_head_type = type(model.lm_head) if type(model.lm_head).__name__ == "Linear" else None
+
+    def supports_linear_projection(self, model):
+        from gpt_lab.model.layers import Linear
+
+        return type(model.lm_head) is Linear
 
     # -- validation / capabilities ------------------------------------ #
 
@@ -242,7 +246,7 @@ def gptlab_adapter(model, tokenizer, **kwargs) -> ModelAdapter:
         raise UnsupportedModelError("not a GPT-Lab DenseTransformer (see is_gptlab_model)")
     if not isinstance(tokenizer, GPTLabTokenizer) and callable(getattr(tokenizer, "encode_batch", None)):
         tokenizer = GPTLabTokenizer(tokenizer)
-    return ModelAdapter(model, tokenizer, backend=GPTLabBackend(model), **kwargs)
+    return ModelAdapter(model, tokenizer, backend=GPTLabBackend(), **kwargs)
 
 
 class GPTLabTokenizer:

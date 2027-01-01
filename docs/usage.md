@@ -1,13 +1,60 @@
 # Flash CORE Eval usage guide
 
+## Output projection
+
+Hugging Face models require an explicit projection. Replace the old two-argument
+binding with a bound adapter. Choose one declaration to match the outer model's
+actual forward, including its operations after `lm_head`.
+
+```python
+from flash_core_eval import FlashCoreEval, ModelAdapter
+
+# Direct head output
+adapter = ModelAdapter(model, tokenizer, project="head")
+evaluator = FlashCoreEval(adapter, batch_size=128)
+
+# For a different model whose forward multiplies by a live scale
+scaled = ModelAdapter(model, tokenizer, project=lambda head, h: head(h) * model.logit_scale)
+```
+
+`project="head"` declares that the head itself produces the final logits.
+For an output softcap, scaling, dtype conversion or other postprocessing, pass
+`project(head, hidden)`. It receives the live head and selected rows of shape
+`(N, width)`. Return the complete `(N, vocab)` logits in native order and
+precision. Call the module to preserve its bias and hooks. Apply every output
+transformation exactly once, including trimming at the native point if it
+affects the transform. Scoring excludes padded vocabulary rows. HF output
+softcap metadata requires a callback even if the native model ignores the
+field. In that case the callback can simply return `head(hidden)`.
+
+The model must permit independent, reordered and chunked predictor rows.
+This applies to the head, callbacks and hooks. Direct HF and generic module replay
+uses three dimensions with one sequence position per row. TorchTitan
+keeps its flat layout. Dependence on specific
+batch sizes, other sequence positions or skipped outer-forward state is
+unsupported. Keep global PyTorch forward hooks and pre-hooks disabled.
+Outer hooks that need logits, tensor subclasses, class monkeypatches and
+hooks changed during evaluation are unsupported. Use equivalent declarations
+on all distributed workers. Rebind after
+structural changes. Verify selected logits against your native forward.
+
+For a verified linear head, the evaluator can read weights directly and
+project only candidate columns for complete single-token choices sharing
+a predictor. Hooks and overrides disable this bypass. A callback uses Torch
+and the full unsharded vocabulary on selected rows. Automatic scoring can
+still rank the resulting logits at a shared predictor. `scoring="exact"`
+normalizes the declared logits over the valid vocabulary. It cannot recover
+omitted transformations. Floating-point results may vary with projection
+shape. The TorchTitan and nanochat bindings already declare their outputs.
+
 ## Evaluate successive checkpoints
 
 ```python
-from flash_core_eval import FlashCoreEval
+from flash_core_eval import FlashCoreEval, ModelAdapter
 
+adapter = ModelAdapter(model, tokenizer, project="head")
 evaluator = FlashCoreEval(
-    model,
-    tokenizer,
+    adapter,
     device=device,                # Optional, defaults to the model device.
     device_mesh=training_mesh,    # Omit for a single device.
     tasks="core",
@@ -23,7 +70,7 @@ final = evaluator.evaluate_full()
 final.print_summary()
 ```
 
-For a single device, `FlashCoreEval(model, tokenizer, batch_size=96).evaluate()` suffices.
+For a single device, use `FlashCoreEval(adapter, batch_size=96).evaluate()`.
 BF16 works the same way. The evaluator follows the model’s compute dtype
 or the active PyTorch autocast context. If you use autocast, prepare and
 evaluate in the same precision context.
@@ -112,7 +159,7 @@ head storing the contiguous global vocabulary interval `[start, stop)`, use
 ```python
 from flash_core_eval import FlashCoreEval, ModelAdapter
 
-adapter = ModelAdapter(model, tokenizer, vocab_range=(start, stop))
+adapter = ModelAdapter(model, tokenizer, project="head", vocab_range=(start, stop))
 evaluator = FlashCoreEval(adapter, batch_size=96, device=device, device_mesh=training_mesh)
 result = evaluator.evaluate()
 result.print_summary()
@@ -263,7 +310,7 @@ Arbitrary masks, right-looking windows and unknown arguments fail on substitutio
   The model must read these attributes on each forward and slice from position zero.
   The adapter reindexes the tables for packed answers. The model keeps its own
   interleaved or split-half rotation.
-- **Output.** By default, return the linear head (`lm_head`) output directly. For a structured
+- **Output.** By default, return the linear head (`lm_head`) output directly, without in-place changes. For a structured
   output or transformed logits, supply `project(head, hidden)`. This stops the
   forward before the named head and calls your function with the live head and
   selected states of shape `(N, width)`. Return the native logits `(N, vocab)`,
@@ -298,7 +345,7 @@ The comparison commands require the benchmark checkout.
 
 - From the checkout, install PyTorch with CUDA support, then run `python -m pip install -e '.[bench]' -r kernels/shared_prefix_attention/requirements.txt`. The run used PyTorch 2.11.0+cu128, Transformers 5.6.2 and FlashAttention 4.0.0b30.
 - Make these providers and their dependencies importable in that environment. The recorded run used [nanochat](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd), [LM Evaluation Harness](https://github.com/EleutherAI/lm-evaluation-harness/tree/2b2c5eab4806f2f54d4131289a6eadb01eb50d69) and [LightEval](https://github.com/huggingface/lighteval/tree/b97a6533bec22c4184b88526366fdf5d73d502c9).
-- By default the runner downloads the pinned [Nanbeige4-3B-Base weights and tokenizer](https://huggingface.co/Nanbeige/Nanbeige4-3B-Base/tree/8eeb73458b8e0ae66f612ef32eca7b1e47f63f47) and the stock CORE bundle. Use `--model owner/model-name` for another compatible Hugging Face model with safetensors, or `--checkpoint /path/to/model` for a local model and tokenizer directory.
+- By default the runner downloads the pinned [Nanbeige4-3B-Base weights and tokenizer](https://huggingface.co/Nanbeige/Nanbeige4-3B-Base/tree/8eeb73458b8e0ae66f612ef32eca7b1e47f63f47) and the stock CORE bundle. The preset declares direct head output. For another direct-head model, use `--model owner/model-name --project head` or `--checkpoint /path/to/model --project head`. For transformed logits pass a bound adapter to the [Python runner](../benchmarks/README.md#compare-a-live-model).
 
 Run a [README comparison command](../README.md#run-the-comparison). The first run renders and tokenizes the full dataset, even for a sample, to keep the original few-shot examples. The runner caches those inputs. Automatic scoring ranks eligible single-token choices and handles samples with no such choices.
 
@@ -354,13 +401,14 @@ At batch size 32 the failing BF16 allocations were 21.69 GiB for LightEval’s o
 
 ### Use the optimized settings in training
 
-For a compatible BF16 model on H100, prepare the batches once before training.
+For a direct-head BF16 Hugging Face model on H100, prepare the batches once before training.
 The backend selects the packed layout automatically.
 
 ```python
-from flash_core_eval import FlashCoreEval
+from flash_core_eval import FlashCoreEval, ModelAdapter
 
-evaluator = FlashCoreEval(model, tokenizer, max_per_task=128, batch_size=96)
+adapter = ModelAdapter(model, tokenizer, project="head")
+evaluator = FlashCoreEval(adapter, max_per_task=128, batch_size=96)
 evaluator.prepare_eval()
 
 # At each evaluation step
@@ -375,7 +423,8 @@ forward and output projection, and returned individual answers. These are
 benchmark choices. BF16 itself requires none of them.
 
 ```python
-evaluator = FlashCoreEval(model, tokenizer, max_per_task=128, max_seq_len=4096, batch_size=96)
+adapter = ModelAdapter(model, tokenizer, project="head")
+evaluator = FlashCoreEval(adapter, max_per_task=128, max_seq_len=4096, batch_size=96)
 evaluator.prepare_eval(
     residency="device",
     scoring="rank",

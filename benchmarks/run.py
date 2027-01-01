@@ -147,6 +147,7 @@ def _parse_args(argv=None):
     model = parser.add_mutually_exclusive_group()
     model.add_argument("--model", help=f"Hugging Face model ID (default: {DEFAULT_MODEL})")
     model.add_argument("--checkpoint", type=Path, help="local model and tokenizer directory")
+    parser.add_argument("--project", choices=["head"], help="declare direct output logits for another HF checkpoint")
     size = parser.add_mutually_exclusive_group(required=True)
     size.add_argument("--questions", type=int, help="total stock CORE questions, balanced across tasks")
     size.add_argument("--full", dest="questions", action="store_const", const="all")
@@ -162,6 +163,10 @@ def _parse_args(argv=None):
         parser.error("questions and repeats must be positive, warmups nonnegative")
     if not args.checkpoint and not args.model:
         args.model = DEFAULT_MODEL
+    if args.model == DEFAULT_MODEL:
+        args.project = RELEASE["project"]
+    elif args.project is None:
+        parser.error("declare --project head for direct logits or use the Python API for transformed outputs")
     args.evaluators = {e: n for i, (e, n) in enumerate(DEFAULTS.items())
                        if (not args.engine or e in args.engine) and args.cell in (None, i)}
     if not args.evaluators:
@@ -190,7 +195,7 @@ def _load(args):
                 digest.update(f.name.encode() + file_digest(stream, "sha256").digest())
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(path, local_files_only=True, dtype=torch.bfloat16)
-    return ModelAdapter(model.to(device), tokenizer), digest.hexdigest()
+    return ModelAdapter(model.to(device), tokenizer, project=args.project), digest.hexdigest()
 
 
 def main(argv=None):

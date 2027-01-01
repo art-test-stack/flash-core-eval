@@ -16,15 +16,20 @@ def test_cli(monkeypatch, model, tok, prepared, capsys):
     args = run._parse_args(["--questions", "506"])
     assert (args.model, args.device, args.repeats) == ("Nanbeige/Nanbeige4-3B-Base", "cuda", 4)
     assert args.evaluators == {"nanochat": None, "harness": 8, "lighteval": 8, "flash": 96}
-    assert run._parse_args(["--full", "--model", "org/model"]).questions == "all"
+    assert args.project == "head"
+    for flag, value in (("--model", "org/model"), ("--checkpoint", "local")):
+        with pytest.raises(SystemExit):
+            run._parse_args(["--full", flag, value])
+        args = run._parse_args(["--full", flag, value, "--project", "head"])
+        assert (args.questions, args.project) == ("all", "head")
     for invalid in (["--questions", "0"], ["--questions", "1", "--full"], ["--full", "--artifact", "data"]):
         with pytest.raises(SystemExit):
             run._parse_args(invalid)
-    monkeypatch.setattr(run, "_load", lambda args: (ModelAdapter(model, tok), "tiny"))
+    monkeypatch.setattr(run, "_load", lambda args: (ModelAdapter(model, tok, project="head"), "tiny"))
     monkeypatch.setattr(run, "stock_artifact", lambda *args: ("unused", "full"))
     monkeypatch.setattr(run, "load_prepared", lambda *a, **k: prepared)
     for size, n in [(["--questions", "3"], 3), (["--full"], 4)]:
-        run.main(size + ["--checkpoint", "local", "--engine", "flash", "--repeats", "1"])
+        run.main(size + ["--checkpoint", "local", "--project", "head", "--engine", "flash", "--repeats", "1"])
         row = json.loads(capsys.readouterr().out)
         assert row["questions"] == n and row["population"] == 4
         assert row["fresh"]["seconds"] > 0 and row["reused"]["seconds"] > 0
@@ -47,7 +52,7 @@ def test_intact_crops_and_whole_question_exclusions(tmp_path, model, tok, choice
     root = make_artifact(tmp_path / "data", "cap16", 16, rows, TINY_TASKS)
     data = load_prepared(root, "cap16", tokenizer=tok, max_context=64, cache_dir=tmp_path)
     source = data.content_digest()
-    result, = run.benchmark(ModelAdapter(model, tok), data, {"flash": 4}, repeats=1)
+    result, = run.benchmark(ModelAdapter(model, tok, project="head"), data, {"flash": 4}, repeats=1)
     assert data.content_digest() == result["source_workload"] == source != result["workload"]
     assert result["excluded_question_ids"] == ["mcq/0"]
     assert result["cropped_rows"] == [["lmq/0", 0]]
@@ -58,7 +63,7 @@ def test_intact_crops_and_whole_question_exclusions(tmp_path, model, tok, choice
 
 
 def test_resume_sweep(tmp_path, prepared, model, tok, monkeypatch):
-    adapter = ModelAdapter(model, tok)
+    adapter = ModelAdapter(model, tok, project="head")
     path = tmp_path / "results.jsonl"
     options = dict(checkpoint="tiny", evidence=path, warmups=0, repeats=1)
     original = run._prepare
@@ -108,7 +113,7 @@ def test_four_evaluators(prepared, model, tok, monkeypatch, tmp_path):
     model.train()
     flags = [p.requires_grad for p in model.parameters()]
     config = {"flash": 4, "nanochat": None, "harness": [2, "auto:4"], "lighteval": [4, "auto"]}
-    adapter = ModelAdapter(model, tok)
+    adapter = ModelAdapter(model, tok, project="head")
     options = dict(repeats=1, checkpoint="tiny", evidence=tmp_path / "results.jsonl")
     rows = run.benchmark(adapter, prepared, config, **options)
     assert len(rows) == 6 and rows[0]["engine"] == "nanochat"

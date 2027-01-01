@@ -82,7 +82,8 @@ def simulate(monkeypatch):
 
 @pytest.mark.parametrize("tp,dp", [(1, 1), (1, 2), (1, 4), (2, 1), (4, 1), (2, 2), (2, 4)])
 def test_mesh_replay(simulate, big_prepared, model, tok, tp, dp):
-    reference = FlashCoreEval(model, tok, batch_size=4, seed=7).prepare_eval(big_prepared, alpha=.5).evaluate(return_details=True)
+    reference = FlashCoreEval(ModelAdapter(model, tok, project="head"), batch_size=4, seed=7)
+    reference = reference.prepare_eval(big_prepared, alpha=.5).evaluate(return_details=True)
     stock, _, score, _ = stock_reference(model, tok, big_prepared)
     assert score == reference.subset_score
     assert reference.decisions == {q: (out[4], out[3]) for q, out in stock.items()}
@@ -99,7 +100,8 @@ def test_mesh_replay(simulate, big_prepared, model, tok, tp, dp):
 
         source.rows = rows
         live = deepcopy(model).train()
-        monitor = FlashCoreEval(live, tok, batch_size=4, seed=7, device_mesh=mesh).prepare_eval(source, alpha=.5)
+        adapter = ModelAdapter(live, tok, project="head")
+        monitor = FlashCoreEval(adapter, batch_size=4, seed=7, device_mesh=mesh).prepare_eval(source, alpha=.5)
         plan = monitor._plan
         full = monitor.evaluate(return_details=True)
         compact = monitor.evaluate(return_details=False)
@@ -129,10 +131,12 @@ def test_mesh_replay(simulate, big_prepared, model, tok, tp, dp):
 
 
 def test_empty_replicas(simulate, prepared, model, tok):
-    reference = FlashCoreEval(model, tok, batch_size=4).prepare_eval(prepared, max_seq_len=4).evaluate(return_details=True)
+    reference = FlashCoreEval(ModelAdapter(model, tok, project="head"), batch_size=4)
+    reference = reference.prepare_eval(prepared, max_seq_len=4).evaluate(return_details=True)
 
     def check(i, groups):
-        monitor = FlashCoreEval(deepcopy(model), tok, batch_size=4, device_mesh=groups).prepare_eval(prepared, max_seq_len=4)
+        adapter = ModelAdapter(deepcopy(model), tok, project="head")
+        monitor = FlashCoreEval(adapter, batch_size=4, device_mesh=groups).prepare_eval(prepared, max_seq_len=4)
         full = monitor.evaluate(return_details=True)
         compact = monitor.evaluate(return_details=False)
         assert full.counts == compact.counts == reference.counts
@@ -146,11 +150,14 @@ def test_empty_replicas(simulate, prepared, model, tok):
 
 def test_weighted_strata(simulate, strat_artifact, model, tok):
     options = dict(ranks="hand", stratified_cap=4, alpha=.5)
-    reference = FlashCoreEval(model, tok, batch_size=4).prepare_eval(strat_artifact, **options).evaluate(return_details=True)
+    reference = FlashCoreEval(ModelAdapter(model, tok, project="head"), batch_size=4)
+    reference = reference.prepare_eval(strat_artifact, **options).evaluate(return_details=True)
     models = [deepcopy(model) for _ in range(2)]
 
     def check(i, groups):
-        plan = FlashCoreEval(models[i], tok, batch_size=4, device_mesh={"dp": groups["dp"]}).prepare_eval(strat_artifact, **options)
+        adapter = ModelAdapter(models[i], tok, project="head")
+        plan = FlashCoreEval(adapter, batch_size=4, device_mesh={"dp": groups["dp"]})
+        plan.prepare_eval(strat_artifact, **options)
         for compact in (True, False):
             result = plan.evaluate(return_details=not compact)
             assert result.stratified.per_task == reference.stratified.per_task
@@ -179,10 +186,10 @@ def test_coordinated_failures(simulate, prepared, model, tok, monkeypatch):
         if i == 0:
             models[i]._device_mesh = SimpleNamespace(mesh_dim_names=("tp",), get_group=lambda _: groups["dp"])
         with pytest.raises(EvaluatorError, match="TP groups differ|peer evaluation failed"):
-            FlashCoreEval(models[i], tok, batch_size=4, device_mesh=groups)
+            FlashCoreEval(ModelAdapter(models[i], tok, project="head"), batch_size=4, device_mesh=groups)
         if i == 0:
             del models[i]._device_mesh
-        monitor = FlashCoreEval(models[i], tok, batch_size=4, device_mesh=groups)
+        monitor = FlashCoreEval(ModelAdapter(models[i], tok, project="head"), batch_size=4, device_mesh=groups)
         with pytest.raises(EvaluatorError, match="batch_size|peer evaluation failed"):
             monitor.prepare_eval(prepared, batch_size=0 if i == 0 else 1)
         with pytest.raises(EvaluatorError, match="workload|peer evaluation failed"):
@@ -234,13 +241,15 @@ def test_complete_core_and_singleton_axes(simulate, model, tok):
         data.cropped.append(0)
     ds = PreparedDataset(data)
     ds.task_table = [dict(task=t, type="lm", n_selected=1, N_t=1, random_baseline=0) for t in CORE_TASKS]
-    reference = FlashCoreEval(model, tok, batch_size=4).prepare_eval(ds).evaluate(return_details=True)
+    reference = FlashCoreEval(ModelAdapter(model, tok, project="head"), batch_size=4)
+    reference = reference.prepare_eval(ds).evaluate(return_details=True)
     assert reference.core is not None
 
     def check(i, groups):
         mesh = SimpleNamespace(mesh_dim_names=("dp", "tp"), get_group=groups.get)
         for placement in (groups, mesh):
-            monitor = FlashCoreEval(deepcopy(model), tok, batch_size=4, device_mesh=placement).prepare_eval(ds)
+            adapter = ModelAdapter(deepcopy(model), tok, project="head")
+            monitor = FlashCoreEval(adapter, batch_size=4, device_mesh=placement).prepare_eval(ds)
             result = monitor.evaluate(return_details=False)
             assert result.core == reference.core and result.per_task == reference.per_task
             assert result.counts.questions_evaluated == len(CORE_TASKS)
@@ -254,12 +263,14 @@ def test_complete_core_and_singleton_axes(simulate, model, tok):
 
 
 def test_ordinary_ddp_ignores_unrelated_mesh(model, tok, prepared):
-    reference = FlashCoreEval(model, tok, batch_size=4).prepare_eval(prepared).evaluate(return_details=True)
+    reference = FlashCoreEval(ModelAdapter(model, tok, project="head"), batch_size=4)
+    reference = reference.prepare_eval(prepared).evaluate(return_details=True)
     model._device_mesh = SimpleNamespace(mesh_dim_names=("dp",))
     wrapper = torch.nn.parallel.DistributedDataParallel.__new__(torch.nn.parallel.DistributedDataParallel)
     torch.nn.Module.__init__(wrapper)
     wrapper.module = model
-    monitor = FlashCoreEval(wrapper, tok, batch_size=4).prepare_eval(prepared)
+    adapter = ModelAdapter(wrapper, tok, project="head")
+    monitor = FlashCoreEval(adapter, batch_size=4).prepare_eval(prepared)
     assert monitor.adapter.model is model
     assert monitor.evaluate(return_details=True).decisions == reference.decisions
 
@@ -275,7 +286,7 @@ def test_missing_attention_on_one_rank_replans_for_all(simulate, prepared, model
     monkeypatch.setattr(evaluator, "_automatic_attention", choose)
 
     def prepare(i, groups):
-        monitor = FlashCoreEval(deepcopy(model), tok, batch_size=4, device_mesh=groups)
+        monitor = FlashCoreEval(ModelAdapter(deepcopy(model), tok, project="head"), batch_size=4, device_mesh=groups)
         return monitor.prepare_eval(prepared)._plan.attention.name
 
     with pytest.warns(RuntimeWarning, match="portable attention"):
@@ -286,10 +297,13 @@ def test_preparation_agreement(simulate, big_prepared, model, tok):
     def check(i, groups):
         axis = groups["tp"] if len(groups["tp"].ranks) > 1 else groups["dp"]
         with pytest.raises(EvaluatorError, match="rectangle"):
-            FlashCoreEval(model, tok, batch_size=4, device_mesh={"tp": axis, "dp": axis})
-        monitor = FlashCoreEval(deepcopy(model), tok, batch_size=4, device_mesh=groups)
+            FlashCoreEval(ModelAdapter(model, tok, project="head"), batch_size=4, device_mesh={"tp": axis, "dp": axis})
+        monitor = FlashCoreEval(ModelAdapter(deepcopy(model), tok, project="head"), batch_size=4, device_mesh=groups)
         with pytest.raises(EvaluatorError, match="workload|peer evaluation failed"):
             monitor._prepare_eval(big_prepared, strategy="ordinary", attention_backend="native" if i else "torch")
+        different = ModelAdapter(model, tok, project="head" if i else lambda head, h: -head(h))
+        with pytest.raises(EvaluatorError, match="workload|peer evaluation failed"):
+            FlashCoreEval(different, batch_size=4, device_mesh=groups).prepare_eval(big_prepared)
         source = copy(big_prepared)
         source.token_ids = big_prepared.token_ids.clone()
         if i == 0:
@@ -312,17 +326,17 @@ def test_detectable_tp_requires_explicit_mesh(simulate, model, tok):
         live = deepcopy(model)
         live._tp_size = 2
         with pytest.raises(EvaluatorError, match="explicit evaluator TP"):
-            FlashCoreEval(live, tok, batch_size=4)
+            FlashCoreEval(ModelAdapter(live, tok, project="head"), batch_size=4)
         live.tp_group = groups["tp"]
-        FlashCoreEval(live, tok, batch_size=4, device_mesh=groups)
+        FlashCoreEval(ModelAdapter(live, tok, project="head"), batch_size=4, device_mesh=groups)
         for owned in (groups, SimpleNamespace(mesh_dim_names=("tp",), get_group=groups.get)):
             live = deepcopy(model)
             live._device_mesh = owned
             with pytest.raises(EvaluatorError, match="explicit evaluator TP"):
-                FlashCoreEval(live, tok, batch_size=4)
+                FlashCoreEval(ModelAdapter(live, tok, project="head"), batch_size=4)
             with pytest.raises(EvaluatorError, match="explicit evaluator TP|peer evaluation failed"):
-                FlashCoreEval(live, tok, batch_size=4, device_mesh={"dp": groups["dp"]})
-            monitor = FlashCoreEval(live, tok, batch_size=4, device_mesh={"tp": groups["tp"]})
+                FlashCoreEval(ModelAdapter(live, tok, project="head"), batch_size=4, device_mesh={"dp": groups["dp"]})
+            monitor = FlashCoreEval(ModelAdapter(live, tok, project="head"), batch_size=4, device_mesh={"tp": groups["tp"]})
             assert monitor.config.device_mesh.tp is groups["tp"]
     simulate(2, 1, check)
 
@@ -330,7 +344,8 @@ def test_detectable_tp_requires_explicit_mesh(simulate, model, tok):
 @pytest.mark.parametrize("mode,dp", [("auto", 1), ("exact", 2)])
 def test_vocabulary_shards(simulate, big_prepared, model, tok, mode, dp, monkeypatch):
     from flash_core_eval import data
-    reference = FlashCoreEval(model, tok, batch_size=4).prepare_eval(big_prepared, scoring=mode).evaluate(return_details=True)
+    reference = FlashCoreEval(ModelAdapter(model, tok, project="head"), batch_size=4)
+    reference = reference.prepare_eval(big_prepared, scoring=mode).evaluate(return_details=True)
     vocab = model.config.vocab_size
     full = copy(big_prepared)
     full.config = "full"
@@ -342,7 +357,7 @@ def test_vocabulary_shards(simulate, big_prepared, model, tok, mode, dp, monkeyp
         weight = live.lm_head.weight.detach()[start:stop].clone()
         padding = torch.full_like(weight[:1], torch.nan)
         live.lm_head.weight = torch.nn.Parameter(torch.cat((weight, padding)))
-        adapter = ModelAdapter(live, tok, vocab_range=(start, stop))
+        adapter = ModelAdapter(live, tok, project="head", vocab_range=(start, stop))
         monitor = FlashCoreEval(adapter, batch_size=4, device_mesh=groups).prepare_eval(
             big_prepared, scoring=mode, max_predictor_states=2)
         plan = monitor._plan
@@ -384,12 +399,12 @@ def test_sharded_scores_and_recoverable_failure(simulate, model, tok, prepared, 
 
     def check(i, groups):
         start, stop = (0, 2) if i == 0 else (2, 5)
-        mesh = FlashCoreEval(model, tok, batch_size=4, device_mesh=groups).config.device_mesh
+        mesh = FlashCoreEval(ModelAdapter(model, tok, project="head"), batch_size=4, device_mesh=groups).config.device_mesh
         head = NativeHead(weight=weights[start:stop], bias=bias[start:stop], valid_vocab=5,
                           softcap=2, vocab_range=(start, stop), reduce=mesh.reduce_score)
         torch.testing.assert_close(token_nll(states, head, pairs), expected)
         assert torch.equal(lm_argmax(states, head), logits.argmax(-1))
-        adapter = ModelAdapter(deepcopy(model), tok, vocab_range=(64*i, 64*i+64))
+        adapter = ModelAdapter(deepcopy(model), tok, project="head", vocab_range=(64*i, 64*i+64))
         monitor = FlashCoreEval(adapter, batch_size=4, device_mesh=groups).prepare_eval(prepared)
         with pytest.raises(EvaluatorError, match="projection failed|peer evaluation failed"):
             monitor.evaluate()
@@ -399,14 +414,18 @@ def test_sharded_scores_and_recoverable_failure(simulate, model, tok, prepared, 
 
 def test_invalid_vocab_ownership(simulate, model, tok, prepared):
     with pytest.raises(EvaluatorError, match="explicit TP"):
-        FlashCoreEval(ModelAdapter(model, tok, vocab_range=(0, 70)), batch_size=4)
+        FlashCoreEval(ModelAdapter(model, tok, project="head", vocab_range=(0, 70)), batch_size=4)
 
     def check(i, groups):
         for other in (None, (69, 128), (71, 128), (70, 127), (70, 129), (70.5, 128)):
-            adapter = ModelAdapter(model, tok, vocab_range=other if i else (0, 70))
+            adapter = ModelAdapter(model, tok, project="head", vocab_range=other if i else (0, 70))
             with pytest.raises(ValueError, match="ownership|vocabulary|layout|peer evaluation failed"):
                 FlashCoreEval(adapter, batch_size=4, device_mesh=groups).prepare_eval(prepared)
-        adapter = ModelAdapter(model, tok, vocab_range=(64*i, 64*i+64))
+        shard = (64*i, 64*i+64)
+        transformed = ModelAdapter(model, tok, project=lambda head, h: head(h), vocab_range=shard)
+        with pytest.raises(EvaluatorError, match="vocabulary shards"):
+            FlashCoreEval(transformed, batch_size=4, device_mesh=groups).prepare_eval(prepared)
+        adapter = ModelAdapter(model, tok, project="head", vocab_range=shard)
         monitor = FlashCoreEval(adapter, batch_size=4, device_mesh=groups)
         with pytest.raises(EvaluatorError, match="layout"):
             monitor.prepare_eval(prepared, max_predictor_states=2+i)

@@ -168,6 +168,14 @@ def make_artifact(root: Path, config: str, cap, rows: list[dict], tasks: list[di
     return root
 
 
+def choice_pair(root, tok, options):
+    """Two competing answers to a single prompt, with the original option order."""
+    row = dict(tiny_rows()[0], prompt="Q", choices=["Q" + option for option in options], gold=0)
+    task = dict(TINY_TASKS[0], N_t=1, n_selected=1, random_baseline=0.5)
+    art = make_artifact(root / "pair", "cap16", 16, [row], [task])
+    return load_prepared(art, "cap16", tokenizer=tok, cache_dir=root / "cache")
+
+
 def tiny_rows() -> list[dict]:
     """Two mc questions, one schema question, one lm question (C1 rows)."""
     rows = [
@@ -1574,16 +1582,17 @@ def test_model_rank_text_digest_bound_to_manifest_and_prepared_routes(rank_artif
     assert ds.source == ready.source
     assert ds.manifest_rank_text_sha256 == ready.manifest_rank_text_sha256 == digest
     from fixtures import make_tiny_model
-    from flash_core_eval.evaluator import FlashCoreEval
+    from flash_core_eval import FlashCoreEval, ModelAdapter
     model = make_tiny_model(1234, 128, 32, 2, 2, 2, 16, 64)
+    adapter = ModelAdapter(model, tok, project="head")
     for source in ((rank_artifact, "full"), ready):
-        result = FlashCoreEval(model, tok, batch_size=4).prepare_eval(source, ranks=path, stratified_cap=2).evaluate()
+        result = FlashCoreEval(adapter, batch_size=4).prepare_eval(source, ranks=path, stratified_cap=2).evaluate()
         assert result.selection == "stratified"
     metadata["embedding"]["rank_text_sha256"] = "0" * 64
     path.write_text(json.dumps(metadata))
     for source in ((rank_artifact, "full"), ready):
         with pytest.raises(DataError, match="rank.text"):
-            FlashCoreEval(model, tok, batch_size=4).prepare_eval(source, ranks=path, stratified_cap=2).evaluate()
+            FlashCoreEval(adapter, batch_size=4).prepare_eval(source, ranks=path, stratified_cap=2).evaluate()
     metadata["embedding"].update(kind="supplied_matrix", source="matrix:test", model=None, revision=None)
     path.write_text(json.dumps(metadata))
     assert D.load_rank_sidecar(path, manifest=manifest).task_sizes == {"taskA": 4, "taskB": 2}
@@ -1642,7 +1651,8 @@ def test_real_hf_split_special_tokens_invalidates_cache(tmp_path):
     artifact = make_artifact(tmp_path / "art", "full", None, [row], [TINY_TASKS[-1]])
     import copy
     from fixtures import make_tiny_model
-    from flash_core_eval.evaluator import FlashCoreEval, EvaluatorError
+    from flash_core_eval import FlashCoreEval, ModelAdapter
+    from flash_core_eval.evaluator import EvaluatorError
 
     class WrappedTokenizer:
         def __init__(self, tokenizer):
@@ -1665,7 +1675,8 @@ def test_real_hf_split_special_tokens_invalidates_cache(tmp_path):
             equivalent = copy.deepcopy(tokenizer)
             equivalent.name_or_path = "cosmetic-copy"
             equivalent("ctx", padding="max_length", truncation=True, max_length=10)
-            assert FlashCoreEval(model, WrappedTokenizer(equivalent), batch_size=4).prepare_eval(prepared).evaluate().counts.questions_evaluated == 1
+            adapter = ModelAdapter(model, WrappedTokenizer(equivalent), project="head")
+            assert FlashCoreEval(adapter, batch_size=4).prepare_eval(prepared).evaluate().counts.questions_evaluated == 1
             for change in ("split", "backend", "eos", "pad"):
                 changed = copy.deepcopy(tokenizer)
                 if change == "split":
@@ -1677,14 +1688,16 @@ def test_real_hf_split_special_tokens_invalidates_cache(tmp_path):
                 handle = model.model.register_forward_pre_hook(lambda *_: pytest.fail("encoding conflict reached forward"))
                 try:
                     with pytest.raises(EvaluatorError, match="encoding"):
-                        FlashCoreEval(model, changed, batch_size=4).prepare_eval(prepared).evaluate()
+                        adapter = ModelAdapter(model, changed, project="head")
+                        FlashCoreEval(adapter, batch_size=4).prepare_eval(prepared).evaluate()
                 finally:
                     handle.remove()
             # The preparation tokenizer itself can be mutated after loading.
             tokenizer.split_special_tokens = not split
             try:
                 with pytest.raises(EvaluatorError, match="encoding"):
-                    FlashCoreEval(model, tokenizer, batch_size=4).prepare_eval(prepared).evaluate()
+                    adapter = ModelAdapter(model, tokenizer, project="head")
+                    FlashCoreEval(adapter, batch_size=4).prepare_eval(prepared).evaluate()
             finally:
                 tokenizer.split_special_tokens = split
     assert fingerprints[0] != fingerprints[1]

@@ -114,10 +114,11 @@ The evaluator remains an independent installation. Point `CORE_EVAL_LOCAL_KERNEL
 
 ```python
 import os
-from flash_core_eval import FlashCoreEval
+from flash_core_eval import FlashCoreEval, ModelAdapter
 
 os.environ["CORE_EVAL_LOCAL_KERNELS"] = "artifacts/shared-prefix-attention"
-evaluator = FlashCoreEval(model, tokenizer, device="cuda", batch_size=64, max_seq_len=2048)
+adapter = ModelAdapter(model, tokenizer, project="head")
+evaluator = FlashCoreEval(adapter, device="cuda", batch_size=64, max_seq_len=2048)
 evaluator.prepare_eval(
     prepared, scoring="exact", max_rows=64, max_batch_tokens=8192,
 )
