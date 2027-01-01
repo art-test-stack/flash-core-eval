@@ -44,7 +44,7 @@ from .attention import (
 )
 from .data import PreparedDataset
 from .layout import MAX_LOGICAL_CONTEXT, MAX_ROWS_PER_FORWARD, PackedBatch, _PromptBatch
-from .model import HFBackend, ModelAdapter, UnsupportedModelError
+from .model import HFBackend, ModelAdapter, UnsupportedModelError, _PROJECT_REQUIRED
 from .scoring import (
     NativeHead,
     SCORING_BACKENDS,
@@ -694,14 +694,11 @@ class _EvalConfig:
         return self
 
 
-def _resolve_adapter(model, tokenizer, cfg: _EvalConfig):
-    """Bind the already-in-memory model (no transformers/gpt-lab import)."""
-    if isinstance(model, ModelAdapter):
-        adapter = model
-        if tokenizer is None:
-            tokenizer = adapter.tokenizer
-    else:
-        adapter = ModelAdapter(model, tokenizer, max_rows=cfg.max_rows)
+def _resolve_adapter(adapter, tokenizer, cfg: _EvalConfig):
+    if not isinstance(adapter, ModelAdapter):
+        raise UnsupportedModelError(_PROJECT_REQUIRED)
+    if tokenizer is None:
+        tokenizer = adapter.tokenizer
     if tokenizer is None:
         raise EvaluatorError("a tokenizer is required")
     dev = torch.device(cfg.device)
@@ -889,7 +886,8 @@ def _identity(monitor, ds, supplied, order, table, config, sidecar):
                  cfg.stratified_cap, cfg.seed, cfg.alpha, cfg.strict, monitor.context,
                  cfg.strategy, cfg.routing, cfg.share_prefix, cfg.omit_suffix, cfg.direct_schedule,
                  cfg.scoring, monitor.attention.name, tuple(b.name for b in monitor.scoring),
-                 adapter.capabilities, adapter.compute_dtype, adapter.vocab_size, D.get_pad_token_id(monitor.tokenizer))
+                 callable(getattr(adapter.backend, "project", None)), adapter.capabilities,
+                 adapter.compute_dtype, adapter.vocab_size, D.get_pad_token_id(monitor.tokenizer))
     return hashlib.sha256(repr(semantics).encode()).digest()
 
 

@@ -11,7 +11,7 @@ from flash_core_eval import FlashCoreEval, ModelAdapter
 from scoring_reference import forward_selected
 from flash_core_eval.attention import shared_prefix_attn
 from flash_core_eval.model import ModelGeometry, UnsupportedModelError
-from test_data import TinyTokenizer, artifact, prepared, tok
+from test_data import TinyTokenizer, artifact, choice_pair, prepared, tok
 
 
 def flash(q, k, v, *, causal, window_size, softmax_scale, softcap):
@@ -76,9 +76,9 @@ class TinyLM(nn.Module):
         return self.output(self.features(ids))
 
 
-def spec(sdpa):
+def spec(sdpa, **options):
     return ModelAdapter(attention="blocks.*.kernel", rope=("cos", "sin") if sdpa else "cache",
-                        lm_head="output")
+                        lm_head="output", **options)
 
 
 @pytest.mark.parametrize("sdpa", [True, False])
@@ -197,6 +197,63 @@ def test_module_attention_preserves_rows_and_restores(layout):
             y = block.kernel(native(q), native(k), native(v), is_causal=True, enable_gqa=True, scale=0.7)
             torch.testing.assert_close(y, native(expected))
     assert all("forward" not in vars(b.kernel) for b in model.blocks.values())
+
+
+@pytest.mark.parametrize("op,options", [
+    (lambda x: x.mul_(4), ("AT", "CO")),
+    (lambda x: x.add_(2), ("BF", "CE")),
+    (lambda x: x.tanh_(), ("BL", "CQ")),
+    (lambda x: x.clamp_(-0.6, 0.6), ("AZ", "DT")),
+])
+@torch.no_grad()
+def test_inplace_output_requires_projection(tmp_path, tok, op, options):
+    torch.manual_seed(71)
+    model = TinyLM(True)
+    head = model.output
+    head.weight.mul_(3)
+    head.bias.mul_(6)
+    model.forward = lambda ids: op(model.output(model.features(ids)))
+    data = choice_pair(tmp_path, tok, options)
+    ids = torch.tensor([r.token_ids for r in data.rows()])
+    native = model(ids)[:, 1:3]
+    losses = F.cross_entropy(native.transpose(1, 2), ids[:, 2:], reduction="none")
+    winner = int(losses.mean(1).argmin())
+    direct = FlashCoreEval(model, tok, adapter=spec(True), batch_size=2).prepare_eval(data)
+    paths = spec(True, project=lambda module, h: op(module(h)))
+    declared = FlashCoreEval(model, tok, adapter=paths, batch_size=2).prepare_eval(data)
+    for inference in (False, True):
+        with torch.inference_mode(inference):
+            with pytest.raises(UnsupportedModelError, match="project"):
+                direct.evaluate()
+            assert model.training and model.output is head
+            result = declared.evaluate(return_details=True)
+            assert result.decisions["mcq/0"][0] == winner
+            assert model.training and model.output is head and not head._forward_pre_hooks
+            torch.testing.assert_close(model(ids)[:, 1:3], native)
+
+
+def test_direct_generic_head_preserves_hook_rank():
+    torch.manual_seed(71)
+    model = TinyLM(True).eval()
+    adapter = spec(True).bind(model, None)
+    ids = torch.tensor([[1, 2, 3]])
+    with model.output.register_forward_hook(lambda m, args, out: -out if out.ndim == 3 else out):
+        expected = model(ids)[0]
+        assert not adapter.supports_linear_projection()
+        torch.testing.assert_close(adapter.head(adapter.forward_hidden(ids).hidden[0]), expected)
+
+
+def test_projection_failure_restores_head(prepared, tok):
+    model = TinyLM(True)
+    head = model.output
+
+    def fail(module, hidden):
+        raise RuntimeError("projection interrupted")
+
+    ev = FlashCoreEval(model, tok, adapter=spec(True, project=fail), batch_size=4)
+    with pytest.raises(RuntimeError, match="projection interrupted"):
+        ev.prepare_eval(prepared).evaluate()
+    assert model.output is head and model.training and not head._forward_pre_hooks
 
 
 def test_positions_and_explicit_projection():

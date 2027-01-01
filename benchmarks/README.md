@@ -4,8 +4,13 @@ After [setup](../docs/usage.md#setup), run from the repository root.
 
 ```bash
 python -m benchmarks.run --questions 506
-python -m benchmarks.run --full --checkpoint /path/to/model --evidence results.jsonl
+python -m benchmarks.run --full --checkpoint /path/to/model --project head --evidence results.jsonl
 ```
+
+The pinned preset declares direct head logits. Other model IDs and local
+checkpoints require `--project head`. Only use it when the outer model returns
+its head logits unchanged. For transformed outputs use the Python runner below
+with a [projection callback](../docs/usage.md#output-projection).
 
 The [release settings](configs/release.toml) use one shared model and one tokenized
 workload. Each CLI round times preparation plus scoring (`fresh`), then scoring

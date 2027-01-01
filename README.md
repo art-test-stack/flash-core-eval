@@ -49,12 +49,13 @@ pip install 'flash-core-eval[hopper]==0.1.0b1'
 
 ## Use it in your training loop
 
-Pass the model and tokenizer you already use for training. Prepare the questions once and reuse the evaluator whenever you pause training for evaluation.
+Bind your live Hugging Face model and tokenizer once. Use `project="head"` only when the model returns the output head's logits directly. For scaling, softcapping or other final operations, [declare the complete projection](docs/usage.md#output-projection). Reuse the evaluator between training steps.
 
 ```python
-from flash_core_eval import FlashCoreEval
+from flash_core_eval import FlashCoreEval, ModelAdapter
 
-evaluator = FlashCoreEval(model, tokenizer, max_per_task=128, batch_size=96)
+adapter = ModelAdapter(model, tokenizer, project="head")
+evaluator = FlashCoreEval(adapter, max_per_task=128, batch_size=96)
 evaluator.prepare_eval()  # Optional. The first evaluate() can prepare the plan.
 
 # At each evaluation step
@@ -76,7 +77,7 @@ This example requires the `hopper` extra and Hugging Face Transformers (`uv add 
 ```python
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from flash_core_eval import FlashCoreEval
+from flash_core_eval import FlashCoreEval, ModelAdapter
 
 name = "Nanbeige/Nanbeige4-3B-Base"
 tokenizer = AutoTokenizer.from_pretrained(name)
@@ -84,7 +85,8 @@ model = AutoModelForCausalLM.from_pretrained(
     name, dtype=torch.bfloat16, attn_implementation="sdpa"
 ).to("cuda")
 
-evaluator = FlashCoreEval(model, tokenizer, max_per_task=128, batch_size=96, max_seq_len=4096)
+adapter = ModelAdapter(model, tokenizer, project="head")
+evaluator = FlashCoreEval(adapter, max_per_task=128, batch_size=96, max_seq_len=4096)
 evaluator.prepare_eval()
 evaluator.evaluate().print_summary()
 ```

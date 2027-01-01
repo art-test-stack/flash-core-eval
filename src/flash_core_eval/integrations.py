@@ -32,6 +32,7 @@ class _TitanTokenizer:
 
 @dataclass(kw_only=True)
 class _TitanBackend(CustomBackend):
+    _flat_head = True
     varlen: bool
 
     def _is_linear(self, head):

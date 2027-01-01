@@ -44,6 +44,7 @@ from test_data import (  # noqa: E402
     TINY_TASKS,
     TinyTokenizer,
     artifact,
+    choice_pair,
     make_artifact,
     make_rank_sidecar,
     prepared,
@@ -62,6 +63,8 @@ transformers = pytest.importorskip("transformers", reason="bench extra: transfor
 
 
 def _plan(model, tokenizer, dataset, *, device, batch_size=4, scoring="exact", **options):
+    if not isinstance(model, ModelAdapter):
+        model = ModelAdapter(model, tokenizer, project="head")
     evaluator = FlashCoreEval(model, tokenizer, batch_size=batch_size, device=device)
     return evaluator._prepare_eval(dataset, scoring=scoring, **options)._plan
 
@@ -581,7 +584,7 @@ def test_packed_missing_attention_fails_at_preparation(prepared, model, tok, mon
     monkeypatch.setattr(backend, "op_for_batch", lambda **kwargs: None)
     monkeypatch.setattr(evaluator_mod, "get_attention_backend", lambda *args, **kwargs: backend)
     with pytest.raises(EvaluatorError, match="did not bind an attention operation"):
-        FlashCoreEval(model, tok, batch_size=4).prepare_eval(prepared, strategy="packed")
+        FlashCoreEval(ModelAdapter(model, tok, project="head"), batch_size=4).prepare_eval(prepared, strategy="packed")
 
 
 def test_return_details_materializes_only_reduced_counts(prepared, model, tok, monkeypatch):
@@ -770,7 +773,7 @@ def test_state_restored_normal_and_exceptional(prepared, model, tok, monkeypatch
     assert not dict(ALL_ATTENTION_FUNCTIONS._local_mapping)
 
     # callable from a trainer with a ready adapter as `model`
-    adapter = ModelAdapter(model, tok)
+    adapter = ModelAdapter(model, tok, project="head")
     res2 = evaluate(adapter, None, prepared, return_details=True, device="cpu", attention_backend="native")
     assert res2.counts.questions_evaluated == 4
     assert [m.training for m in model.modules()] == states
@@ -796,7 +799,7 @@ def test_device_mismatch_rejected_without_moving_model(prepared, model, tok, mon
 
 
 def test_cuda_shorthand_matches_existing_device_without_move(prepared, model, tok, monkeypatch):
-    adapter = ModelAdapter(model, tok)
+    adapter = ModelAdapter(model, tok, project="head")
     monkeypatch.setattr(ModelAdapter, "device", property(lambda self: torch.device("cuda:1")))
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
 
@@ -1055,7 +1058,7 @@ def test_packed_perturbation_isolation(prepared, model, tok):
     assert len(sel) == 4
     b = pack_shared_prefix(sel, max_rows=4, max_context=64, max_width=64)
     assert b.prefix_len > 0 and b.n_rows == 4  # mcq/0 shares its prefix, mcq/1 rides along
-    adapter = ModelAdapter(model, tok)
+    adapter = ModelAdapter(model, tok, project="head")
 
     def run(ids):
         out = adapter.forward_hidden(
@@ -1134,10 +1137,10 @@ def test_packed_native_attention_restored_on_exception(prepared, model, tok, mon
     assert not dict(ALL_ATTENTION_FUNCTIONS._local_mapping)
 
 
-def test_packed_gqa_nondefault_scale_softcap_hf(prepared, tok, monkeypatch):
-    """GQA + a nondefault native attention scale + logits softcap through the
+def test_packed_gqa_nondefault_scale_hf(prepared, tok, monkeypatch):
+    """GQA + a nondefault native attention scale through the
     packed path, vs independent native rows and the stock reference."""
-    model = make_model(num_key_value_heads=1, logits_softcap=30.0)  # GQA + softcap
+    model = make_model(num_key_value_heads=1)
     for layer in model.model.layers:
         layer.self_attn.scaling = 0.5  # nondefault native scale (not 1/sqrt(16)=0.25)
     from unittest.mock import Mock
@@ -1181,7 +1184,7 @@ def test_attention_backend_name_and_hardware_rejection(prepared, tok):
     metal on non-MPS hardware is rejected BEFORE any forward with no silent
     fallback (the actual used backend is never faked)."""
     model = make_model()
-    adapter = ModelAdapter(model, tok)
+    adapter = ModelAdapter(model, tok, project="head")
     with pytest.raises(EvaluatorError, match="attention_backend"):
         evaluate(adapter, tok, prepared, device="cpu", attention_backend="fa4")
     with pytest.raises(EvaluatorError, match="packed"):
@@ -1714,7 +1717,7 @@ def test_scoring_backend_name_and_strict_rejection(prepared, tok):
     from flash_core_eval.scoring import UnsupportedBackendError as ScoringUnsupported
 
     model = make_model()
-    adapter = ModelAdapter(model, tok)
+    adapter = ModelAdapter(model, tok, project="head")
     with pytest.raises(EvaluatorError, match="scoring_backend"):
         evaluate(adapter, tok, prepared, device="cpu", scoring_backend="fa4")
     for strict in (True, False):
@@ -1806,7 +1809,7 @@ def test_multi_prefix_predictor_only_compares_with_independent_native(model, tok
     assert batch.segments.tolist() == [[0, 3, 0, -1], [3, 4, 3, 0], [4, 5, 3, 0],
                                       [5, 7, 0, -1], [7, 8, 2, 3], [8, 9, 2, 3]]
     options = dict(device="cpu", max_rows=4, max_seq_len=64, max_batch_tokens=64)
-    adapter = ModelAdapter(model, tok, max_rows=4)
+    adapter = ModelAdapter(model, tok, project="head", max_rows=4)
     for _ in range(2):
         reference = evaluate(adapter, tok, dataset, return_details=True, strategy="ordinary", attention_backend="native", **options)
         result = evaluate(adapter, tok, dataset, return_details=True, strategy="packed-multi", **options)
@@ -1824,7 +1827,7 @@ def test_multi_prefix_predictor_only_compares_with_independent_native(model, tok
 @pytest.mark.parametrize("strategy,backend", [("auto", "native"), ("ordinary", "torch"),
                                                ("packed-multi", "torch")])
 def test_prepared_monitor_owns_plan_and_reads_live_weights(prepared, model, tok, monkeypatch, strategy, backend):
-    adapter = ModelAdapter(model, tok, max_rows=2)
+    adapter = ModelAdapter(model, tok, project="head", max_rows=2)
     opts = dict(device="cpu", strategy=strategy, attention_backend=backend)
     monitor = _plan(adapter, None, prepared, batch_size=2, **opts)
     expected = evaluate(model, tok, prepared, return_details=True, **dict(opts, strategy="combined" if strategy == "auto" else strategy,
@@ -1971,15 +1974,148 @@ def test_seeded_task_order_is_independent_of_batches(big_prepared, model, tok):
     expected = ["mcq/4", "mcq/0", "mcq/3", "mcq/1", "mcq/2",
                 "schemaq/0", "schemaq/1", "lmq/0", "lmq/1"]
     fresh = evaluate(model, tok, big_prepared, return_details=True, max_rows=2, **options)
-    plan = FlashCoreEval(model, tok, batch_size=4)
+    plan = FlashCoreEval(ModelAdapter(model, tok, project="head"), batch_size=4)
     plan.prepare_eval(big_prepared, seed=7)
     for result in (fresh, plan.evaluate(return_details=True)):
         assert list(result.decisions) == expected
         assert result.subset_score == fresh.subset_score
 
 
+def test_hf_projection_required(model, tok):
+    with pytest.raises(UnsupportedModelError, match='project="head"'):
+        ModelAdapter(model, tok)
+    with pytest.raises(UnsupportedModelError, match='project="head"'):
+        FlashCoreEval(model, tok, batch_size=4)
+    with pytest.raises(TypeError, match="backend"):
+        ModelAdapter(model, tok, backend=object(), project="head")
+
+
+@torch.no_grad()
+def test_cohere_native_scale(tmp_path, tok):
+    from transformers import CohereConfig, CohereForCausalLM
+
+    torch.manual_seed(71)
+    model = CohereForCausalLM(CohereConfig(
+        hidden_size=16, num_attention_heads=2, num_key_value_heads=1, intermediate_size=32,
+        max_position_embeddings=32, num_hidden_layers=2, vocab_size=128, tie_word_embeddings=True,
+        bos_token_id=1, eos_token_id=2, pad_token_id=0, attn_implementation="sdpa")).eval()
+    data = choice_pair(tmp_path, tok, ("CE", "DG"))
+    ids = torch.tensor([r.token_ids for r in data.rows()])
+    native = model(ids, use_cache=False, output_hidden_states=True)
+    states = native.hidden_states[-1][:, 1:3].reshape(-1, 16)
+    targets = ids[:, 2:].reshape(-1)
+
+    def winner(logits):
+        return int(F.cross_entropy(logits, targets, reduction="none").view(2, 2).mean(1).argmin())
+
+    expected = native.logits[:, 1:3].reshape(-1, 128)
+    assert model.lm_head.weight is model.model.embed_tokens.weight
+    assert winner(expected) == 0 and winner(model.lm_head(states)) == 1
+    adapter = ModelAdapter(model, tok, project=lambda head, h: head(h) * model.logit_scale)
+    assert not adapter.supports_linear_projection()
+    torch.testing.assert_close(adapter.head(states), expected)
+    for mode in ("auto", "exact"):
+        ev = FlashCoreEval(adapter, batch_size=2).prepare_eval(data, scoring=mode)
+        assert ev.evaluate(return_details=True).decisions["mcq/0"] == (0, True)
+
+
+@torch.no_grad()
+def test_declared_softcap_and_cast(model, tok, prepared):
+    model.config.logits_softcap = 0.07
+    ids = torch.tensor([[1, 85, 71, 73]])
+    # Llama ignores this field. Make the actual outer forward apply the operation.
+    native = model.forward
+    output = native(ids, output_hidden_states=True)
+    states = output.hidden_states[-1][0]
+    with pytest.raises(UnsupportedModelError, match="project"):
+        ModelAdapter(model, tok, project="head")
+    plain = ModelAdapter(model, tok, project=lambda head, h: head(h))
+    torch.testing.assert_close(plain.head(states), output.logits[0])
+
+    def cap(x):
+        return (x.float() / 0.07).tanh() * 0.07
+
+    def forward(*args, **kwargs):
+        out = native(*args, **kwargs)
+        out.logits = cap(out.logits)
+        return out
+
+    model.forward = forward
+    expected = model(ids).logits[0]
+    assert not torch.allclose(expected, cap(expected))
+    adapter = ModelAdapter(model, tok, project=lambda head, h: cap(head(h)))
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert adapter.head(states).dtype == torch.float32
+    torch.testing.assert_close(adapter.head(states), expected)
+    outcomes = stock_reference(model, tok, prepared)[0]
+    for mode in ("auto", "exact"):
+        ev = FlashCoreEval(adapter, batch_size=4).prepare_eval(prepared, scoring=mode)
+        result = ev.evaluate(return_details=True)
+        assert result.decisions == {q: (r[4], r[3]) for q, r in outcomes.items()}
+
+
+def test_rank_projection_uses_live_contract(model, tok, tmp_path, monkeypatch):
+    from flash_core_eval.scoring import NativeHead
+
+    data = choice_pair(tmp_path, tok, ("A", "B"))
+    linear, calls = NativeHead._linear, []
+
+    def spy(self, h, rows):
+        calls.append((len(h), len(rows) if rows is not None else self.vocab_size))
+        return linear(self, h, rows)
+
+    monkeypatch.setattr(NativeHead, "_linear", spy)
+    direct = ModelAdapter(model, tok, project="head")
+    ev = FlashCoreEval(direct, batch_size=2).prepare_eval(data)
+    ev.evaluate()
+    assert calls == [(1, 2)]
+    calls.clear()
+
+    def project(head, h):
+        assert head is model.lm_head and h.shape == (1, 32)
+        calls.append("callback")
+        return -head(h)
+
+    transformed = ModelAdapter(model, tok, project=project)
+    other = FlashCoreEval(transformed, batch_size=2).prepare_eval(data)
+    expected = other.evaluate(return_details=True)
+    assert calls == ["callback"]
+    with model.lm_head.register_forward_hook(lambda m, args, out: -out if out.ndim == 3 else out):
+        native = stock_reference(model, tok, data)[0]["mcq/0"]
+        actual = ev.evaluate(return_details=True)
+        assert actual.decisions == expected.decisions
+        assert actual.decisions["mcq/0"][0] == native[4]
+    with model.lm_head.register_forward_pre_hook(lambda m, args: (-args[0],)):
+        assert ev.evaluate(return_details=True).decisions == expected.decisions
+    assert calls == ["callback"]
+    for register in (torch.nn.modules.module.register_module_forward_hook,
+                     torch.nn.modules.module.register_module_forward_pre_hook):
+        with register(lambda *args: None), pytest.raises(UnsupportedModelError, match="global"):
+            ev.evaluate()
+    ev.evaluate()
+    assert calls[-1] == (1, 2)
+
+
+def test_backend_without_linear_permission(model, tok, tmp_path):
+    from types import SimpleNamespace
+
+    # A third-party backend can transform logits even when it exposes an ordinary Linear.
+    native = ModelAdapter(model, tok, project="head").backend
+    backend = SimpleNamespace(validate=native.validate, capabilities=native.capabilities,
+                              compute_dtype=native.compute_dtype, trunk=native.trunk,
+                              head=lambda m, h, upcast=False: -m.lm_head(h))
+    adapter = ModelAdapter(model, tok, backend=backend)
+    assert not adapter.supports_linear_projection()
+    data = choice_pair(tmp_path, tok, ("A", "B"))
+    ids = torch.tensor([row.token_ids for row in data.rows()])
+    logits = model(ids).logits[0, 1, ids[:, 2]]
+    assert logits[0] != logits[1]
+    result = FlashCoreEval(adapter, batch_size=2).prepare_eval(data).evaluate(return_details=True)
+    assert result.decisions["mcq/0"][0] == int((-logits).argmax())
+
+
 def test_backend_projection_eligibility(model, tok, monkeypatch):
-    adapter = ModelAdapter(model, tok)
+    adapter = ModelAdapter(model, tok, project="head")
     assert adapter.supports_linear_projection()
     monkeypatch.setattr(adapter.backend, "supports_linear_projection", lambda model: False, raising=False)
     assert not adapter.supports_linear_projection()
@@ -2047,7 +2183,8 @@ def test_bounded_projection_preserves_targets(prepared, model, tok, monkeypatch)
 
 def test_grouped_native_and_shared_routes(prepared, model, tok):
     options = dict(strategy="packed-multi", attention_backend="torch", routing="by_question_type")
-    monitor = FlashCoreEval(model, tok, batch_size=4)._prepare_eval(prepared, seed=7, **options)
+    adapter = ModelAdapter(model, tok, project="head")
+    monitor = FlashCoreEval(adapter, batch_size=4)._prepare_eval(prepared, seed=7, **options)
     result = monitor.evaluate(return_details=True)
     native = evaluate(model, tok, prepared, return_details=True, seed=7, device="cpu", attention_backend="native")
     assert {step.attention for step in monitor._plan.forwards} == {None, shared_prefix_attn}
@@ -2074,7 +2211,8 @@ def test_flash_core_eval_automatic_stock_lifecycle(tmp_path, model, tok, monkeyp
     monkeypatch.setattr(build, "EVAL_BUNDLE_URL", archive.as_uri())
     monkeypatch.setattr(build, "PINNED_BUNDLE_SHA256", build.sha256_file(archive))
     before = random.getstate(), np.random.get_state(), torch.get_rng_state()
-    monitor = FlashCoreEval(model, tok, batch_size=4, tasks="hellaswag,arc-easy,piqa", max_per_task=7, seed=7)
+    adapter = ModelAdapter(model, tok, project="head")
+    monitor = FlashCoreEval(adapter, batch_size=4, tasks="hellaswag,arc-easy,piqa", max_per_task=7, seed=7)
     assert not D.default_cache_dir().exists()
     monitor.prepare_eval(strategy="packed", scoring="rank")
     result = monitor.evaluate(return_details=True)
@@ -2103,11 +2241,11 @@ def test_flash_core_eval_automatic_stock_lifecycle(tmp_path, model, tok, monkeyp
         exhaustive = monitor.evaluate_full(return_details=True)
         assert exhaustive.counts.questions_evaluated == len(exhaustive.decisions) == 60
         assert exhaustive.core is None and exhaustive.per_task.keys() == result.per_task.keys()
-        fresh = FlashCoreEval(model, tok, batch_size=4, tasks="hellaswag,arc-easy,piqa", max_per_task=7)
+        fresh = FlashCoreEval(adapter, batch_size=4, tasks="hellaswag,arc-easy,piqa", max_per_task=7)
         assert fresh.evaluate_full().per_task == exhaustive.per_task
         assert fresh._plan is None and monitor._plan is previous
         assert len(released) == 2 and all(ref() is None for ref in released)
-    complete = FlashCoreEval(model, tok, batch_size=4)
+    complete = FlashCoreEval(adapter, batch_size=4)
     full = complete.evaluate(return_details=True)
     counts = complete.evaluate(return_details=False)
     assert counts.core == full.core and counts.subset_score is None
@@ -2116,12 +2254,13 @@ def test_flash_core_eval_automatic_stock_lifecycle(tmp_path, model, tok, monkeyp
     assert full.core == pytest.approx(sum(t.c_t for t in full.per_task.values()) / 22)
     assert D.select_tasks("core") == labels and D.select_tasks("hellaswag-zeroshot") == (labels[0],)
     with pytest.raises(D.DataError, match="all"):
-        FlashCoreEval(model, tok, batch_size=4, tasks="all")
+        FlashCoreEval(adapter, batch_size=4, tasks="all")
     with pytest.raises(D.DataError, match="gsm8k"):
-        FlashCoreEval(model, tok, batch_size=4, tasks="gsm8k")
+        FlashCoreEval(adapter, batch_size=4, tasks="gsm8k")
 
     monkeypatch.setattr(build, "load_bundle", lambda *_: pytest.fail("rendered twice"))
-    replay = FlashCoreEval(model, tok, batch_size=4, tasks="arc_easy,piqa,hellaswag", max_per_task=7, seed=42).evaluate(return_details=True)
+    replay = FlashCoreEval(adapter, batch_size=4, tasks="arc_easy,piqa,hellaswag", max_per_task=7, seed=42)
+    replay = replay.evaluate(return_details=True)
     assert replay.decisions == result.decisions and list(replay.decisions) != list(result.decisions)
     monkeypatch.setattr(D, "load_prepared", lambda *a, **k: pytest.fail("loaded twice"))
     assert monitor.evaluate(return_details=True).decisions == result.decisions
@@ -2141,26 +2280,27 @@ def test_geometry_limits_and_mixed_task_pooling(tmp_path, tok, monkeypatch):
     table = [dict(task=t, type="lm", n_selected=3, N_t=3, random_baseline=0)
              for t in ("arc_easy", "piqa")]
     ds = load_prepared(make_artifact(tmp_path, "full", None, rows, table), "full", tokenizer=tok)
+    adapter = ModelAdapter(model, tok, project="head")
     with pytest.raises(TypeError, match="batch_size"):
-        FlashCoreEval(model, tok)
+        FlashCoreEval(ModelAdapter(model, tok, project="head"))
     with pytest.raises(ValueError, match="batch_size mapping cannot be empty"):
-        FlashCoreEval(model, tok, batch_size={})
+        FlashCoreEval(adapter, batch_size={})
     with pytest.raises(ValueError, match="batch_size.*arc_easy"):
-        FlashCoreEval(model, tok, batch_size={"piqa": 1}).prepare_eval(ds)
+        FlashCoreEval(adapter, batch_size={"piqa": 1}).prepare_eval(ds)
     reference = evaluate(model, tok, ds, return_details=True, device="cpu", max_rows=1, attention_backend="native")
     for size, shapes in [(3, [3, 3]), ({"arc-easy": 2, "default": 4}, [2, 2, 2]),
                          ({"piqa": 1, "arc_easy": 1}, [1] * 6)]:
-        monitor = FlashCoreEval(model, tok, batch_size=size).prepare_eval(ds)
+        monitor = FlashCoreEval(adapter, batch_size=size).prepare_eval(ds)
         assert [f.input_ids.shape[0] for f in monitor._plan.forwards] == shapes
         result = monitor.evaluate(return_details=True)
         assert list(result.predictions.items()) == list(reference.predictions.items())
         assert result.per_task == reference.per_task
-    subset = FlashCoreEval(model, tok, batch_size=4, tasks="arc-easy").prepare_eval(ds).evaluate(return_details=True)
+    subset = FlashCoreEval(adapter, batch_size=4, tasks="arc-easy").prepare_eval(ds).evaluate(return_details=True)
     assert subset.per_task == {"arc_easy": reference.per_task["arc_easy"]}
     assert subset.core is None
     for bad in ("auto", {"default": "auto"}, {"piqa": 0}, {"arc_easy": 2, "arc-easy": 3}, {"unknown": 4}):
         with pytest.raises(ValueError):
-            FlashCoreEval(model, tok, batch_size=bad)
+            FlashCoreEval(adapter, batch_size=bad)
 
     # A shared predictor and greedy states can share a native Transformer call.
     rows[0].update(type="mc", choices=["QQQQa", "QQQQb"], full="", gold=1)
@@ -2178,7 +2318,7 @@ def test_geometry_limits_and_mixed_task_pooling(tmp_path, tok, monkeypatch):
         assert len(plan.forwards) == 1
         assert [p.mode for p in plan.forwards[0].plan.passes] == ["rank"]
 
-    monitor = FlashCoreEval(model, tok, batch_size=4).prepare_eval(ds)
+    monitor = FlashCoreEval(adapter, batch_size=4).prepare_eval(ds)
     assert monitor.evaluate(return_details=True).decisions == reference.decisions
     linear = model.lm_head.forward
     monkeypatch.setattr(model.lm_head, "forward", lambda hidden: -linear(hidden))
@@ -2213,7 +2353,7 @@ def test_setup_hooks_and_chunked_greedy(prepared, model, tok):
             return super().setup_batching(rows, ctx)
 
     reference = evaluate(model, tok, prepared, return_details=True, device="cpu", strategy="auto")
-    monitor = Custom(model, tok, batch_size=4)
+    monitor = Custom(ModelAdapter(model, tok, project="head"), batch_size=4)
     assert setup == ["attention", "scoring"]
     setup.clear()
     monitor.prepare_eval(prepared, scoring="exact", max_predictor_states=1)
@@ -2281,7 +2421,7 @@ def test_physical_budget_never_crops_logical_inputs(prepared, model, tok, strate
 
 @pytest.mark.parametrize("global_kv,local_q,local_kv", [(1, 1, 1), (2, 1, 1), (2, 2, 2), (1, 2, 1)])
 def test_tp_local_geometry(model, tok, global_kv, local_q, local_kv):
-    adapter = ModelAdapter(model, tok)
+    adapter = ModelAdapter(model, tok, project="head")
     for layer in model.model.layers:
         attn = layer.self_attn
         attn.q_proj = torch.nn.Linear(32, 16 * local_q)
@@ -2298,7 +2438,7 @@ def test_tp_local_geometry(model, tok, global_kv, local_q, local_kv):
 def test_tp_fused_projection_uses_local_tensor(model, tok):
     from types import SimpleNamespace as NS
 
-    adapter = ModelAdapter(model, tok)
+    adapter = ModelAdapter(model, tok, project="head")
     weight = NS(shape=(32, 16), to_local=lambda: torch.empty(24, 16))
     attn = NS(qkv_proj=NS(weight=weight), o_proj=torch.nn.Linear(8, 16))
     adapter.model = NS(blocks=[NS(attention=attn, ffn=NS(w_2=torch.nn.Linear(16, 16)))])
@@ -2308,7 +2448,7 @@ def test_tp_fused_projection_uses_local_tensor(model, tok):
 def test_tp_uses_smallest_workspace_before_planning(prepared, model, tok, monkeypatch):
     from flash_core_eval.batching import batch_limits
 
-    adapter = ModelAdapter(model, tok)
+    adapter = ModelAdapter(model, tok, project="head")
     cfg = evaluator_mod._EvalConfig("cpu", batch_size=4).validate()
     cfg.device_mesh.tp, cfg.device_mesh.tp_size = "tp", 2
     scoring = evaluator_mod._bind_scoring(cfg, adapter)
@@ -2376,7 +2516,7 @@ def test_initialization_capability_routes(model, tok, monkeypatch, device, capab
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: calls.append(d) or capability)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        monitor = FlashCoreEval(ModelAdapter(model, tok), batch_size=4, device=device)
+        monitor = FlashCoreEval(ModelAdapter(model, tok, project="head"), batch_size=4, device=device)
     assert len(caught) == int(warns)
     assert len(calls) == int(device.startswith("cuda"))
     assert monitor.attention.name == "native" and monitor.config.strategy == "combined"
@@ -2386,7 +2526,7 @@ def test_automatic_attention_routes_and_fallback(prepared, model, tok, monkeypat
     from types import SimpleNamespace
     from flash_core_eval.attention import get_attention_backend
 
-    monitor = FlashCoreEval(model, tok, batch_size=1)
+    monitor = FlashCoreEval(ModelAdapter(model, tok, project="head"), batch_size=1)
     reference = monitor.prepare_eval(prepared).evaluate(return_details=True)
     for option in ({"routing": "adaptive"}, {"attention_backend": "native"}):
         with pytest.raises(TypeError, match="benchmark"):

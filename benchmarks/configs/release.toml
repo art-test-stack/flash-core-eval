@@ -1,5 +1,6 @@
 model = "Nanbeige/Nanbeige4-3B-Base"
 revision = "8eeb73458b8e0ae66f612ef32eca7b1e47f63f47"
+project = "head"
 max_seq_len = 4096
 seed = 7
 

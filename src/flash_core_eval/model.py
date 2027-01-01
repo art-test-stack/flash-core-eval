@@ -20,7 +20,7 @@ import contextlib
 import math
 import threading
 from dataclasses import dataclass, replace
-from typing import Callable, Optional, Protocol
+from typing import Callable, Literal, Optional, Protocol
 
 import torch
 
@@ -28,7 +28,13 @@ from .layout import _default_positions, _default_segments
 
 
 class UnsupportedModelError(ValueError):
-    """Raised before any forward when the wrapped model uses unsupported semantics."""
+    """The wrapped model cannot be evaluated with the declared semantics."""
+
+
+_PROJECT_REQUIRED = (
+    'For direct HF logits use FlashCoreEval(ModelAdapter(model, tokenizer, project="head"), batch_size=128). '
+    'For transformed logits supply a project(head, hidden) callable.'
+)
 
 
 def normalize_window(window) -> Optional[int]:
@@ -115,6 +121,18 @@ class TrunkOutput:
     hidden: torch.Tensor   # (B, T, D) after the native final norm; full head NOT executed
 
 
+def _project_logits(head, hidden, project, vocab_size, upcast, *, flat=False):
+    if project is not None:
+        logits = project(head, hidden)
+    elif flat:
+        logits = head(hidden)
+    else:
+        # Keep the native decoder rank for module overrides and hooks.
+        logits = head(hidden[:, None, :]).squeeze(1)
+    logits = logits[..., :vocab_size]
+    return logits.float() if upcast else logits
+
+
 class ModelBackend(Protocol):
     """Native forward, attention substitution and selected output projection."""
 
@@ -153,24 +171,32 @@ class ModelAdapter:
     """Wrap a live causal LM, or specify attention, positions and output by name.
 
     Pass an unbound path specification to FlashCoreEval(model, tokenizer, batch_size=4, adapter=...).
-    Bind Hugging Face models and explicit backends with ModelAdapter(model, tokenizer, ...).
+    For HF, declare project="head" only if the live head returns the native logits directly.
+    Otherwise project(head, hidden) must reproduce all output operations independently
+    for each selected row of (N, width), returning (N, vocab) logits.
     """
 
     def __init__(self, model=None, tokenizer=None, *, backend: Optional[ModelBackend] = None,
                  max_rows: Optional[int] = None, trunk=None, vocab_range: tuple[int, int] | None = None,
                  attention: str | None = None, rope: str | tuple[str, str] | None = None,
-                 positions: str | None = None, **options):
+                 positions: str | None = None,
+                 project: Literal["head"] | Callable[[torch.nn.Module, torch.Tensor], torch.Tensor] | None = None,
+                 **options):
         if attention is not None or rope is not None or positions is not None or options:
             from ._custom import CustomBackend
             if model is not None or tokenizer is not None or backend is not None or trunk is not None:
                 raise TypeError("pass custom paths alone via FlashCoreEval(..., adapter=ModelAdapter(...))")
             if not attention or (rope is None) == (positions is None):
                 raise TypeError("custom models require attention and exactly one of rope or positions")
-            backend = CustomBackend(attention, rope, positions=positions, **options)
+            backend = CustomBackend(attention, rope, positions=positions, project=project, **options)
         elif model is None:
             raise TypeError("an unbound ModelAdapter requires custom model paths only")
         elif backend is None:
-            backend = hf_backend(model)  # raises UnsupportedModelError if not HF-like
+            if isinstance(model, torch.nn.parallel.DistributedDataParallel):
+                model = model.module
+            backend = hf_backend(model, project=project)
+        elif project is not None:
+            raise TypeError("an explicit backend owns its projection")
         self.model = model
         self.tokenizer = tokenizer
         self.backend = backend
@@ -225,13 +251,16 @@ class ModelAdapter:
 
     def supports_linear_projection(self) -> bool:
         """Check the live head before bypassing its forward for selective projection."""
+        # Global pre-hooks would also run on an intercepted head before replay.
+        hooks = torch.nn.modules.module
+        if hooks._global_forward_hooks or hooks._global_forward_pre_hooks:
+            raise UnsupportedModelError("remove global PyTorch forward hooks and pre-hooks before evaluation")
         head = self.lm_head
-        if "forward" in vars(head) or head._forward_hooks or head._forward_pre_hooks:
+        if ("forward" in vars(head) or head._forward_hooks or head._forward_pre_hooks
+                or getattr(head, "_compiled_call_impl", None) is not None):
             return False
         check = getattr(self.backend, "supports_linear_projection", None)
-        if check is not None:
-            return check(self.model)
-        return type(head) in (torch.nn.Linear, getattr(self.backend, "linear_head_type", None))
+        return check is not None and check(self.model)
 
     def _local_geometry(self, heads, kv_heads, dim, intermediate):
         """Bound local Q heads, KV heads and MLP width at preparation time."""
@@ -392,13 +421,13 @@ class ModelAdapter:
 # ---------------------------------------------------------------------- #
 
 
-def hf_backend(model) -> ModelBackend:
+def hf_backend(model, *, project) -> ModelBackend:
     """Return the built-in HF backend if `model` looks like a HF ForCausalLM."""
     cfg = getattr(model, "config", None)
     if (hasattr(model, "model") and hasattr(model, "lm_head")
             and cfg is not None and hasattr(cfg, "_attn_implementation")
             and hasattr(model.model, "layers")):
-        return HFBackend()
+        return HFBackend(project=project)
     raise UnsupportedModelError(
         "model is not HF-style (needs .model/.lm_head/.config._attn_implementation); "
         "supply a ModelAdapter with custom paths or an explicit backend")
@@ -441,14 +470,23 @@ class HFBackend:
       dynamic/length-dependent and absolute-position modes are rejected;
     - optional GQA, per-layer sliding windows (window=(left, 0)), Q/K norm
       modules when present (applied natively before the registry call);
-    - optional logits softcap via config.logits_softcap using the standard HF
-      tanh formula; attention softcap is rejected for sdpa (the native
+    - declared output projection;
+    - attention softcap is rejected for sdpa (the native
       registry raises for it) and passed through for eager;
     - the attention scale actually supplied by each module (`scaling` kwarg,
       e.g. head_dim**-0.5) is forwarded to the injected op, never overridden.
     """
 
     attn_layout = "BHTD"  # HF registry: inputs (B,H,T,D), outputs (B,T,H,D)
+
+    def __init__(self, *, project):
+        if not callable(project) and project != "head":
+            raise UnsupportedModelError(_PROJECT_REQUIRED)
+        self.project = project if callable(project) else None
+
+    def supports_linear_projection(self, model):
+        return (type(self) is HFBackend and "head" not in vars(self) and self.project is None
+                and type(model.lm_head) is torch.nn.Linear)
 
     # -- validation / capabilities ------------------------------------ #
 
@@ -465,8 +503,9 @@ class HFBackend:
         elif impl not in ("sdpa", "eager"):
             raise UnsupportedModelError(f"HF attn implementation {impl!r} unsupported by the adapter")
         validate_rope(cfg)
-        if getattr(cfg, "final_logit_softcapping", False):
-            raise UnsupportedModelError("final_logit_softcapping rejected; only config.logits_softcap tanh formula")
+        if self.project is None and (getattr(cfg, "final_logit_softcapping", None) is not None or
+                                     getattr(cfg, "logits_softcap", None) is not None):
+            raise UnsupportedModelError("output softcap metadata requires an explicit project(head, hidden)")
         attn_softcap = getattr(cfg, "attn_softcap", None)
         if attn_softcap is not None and impl == "sdpa":
             raise UnsupportedModelError(
@@ -491,12 +530,12 @@ class HFBackend:
             positional="rope",
             rope_type=_rope_type(cfg),
             native_scale=getattr(attn0, "scaling", None),
-            logits_softcap=getattr(cfg, "logits_softcap", None),
+            logits_softcap=None,
             attention_softcap=getattr(cfg, "attn_softcap", None),
             sliding_window=bool(sliding),
             gqa=geometry.kv_heads != geometry.heads,
             qk_norm=hasattr(attn0, "q_norm") and hasattr(attn0, "k_norm"),
-            head_bias=model.lm_head.bias is not None,
+            head_bias=getattr(model.lm_head, "bias", None) is not None,
             head_dtype=model.lm_head.weight.dtype,
             tied_embeddings=bool(getattr(cfg, "tie_word_embeddings", False)),
             max_context=int(cfg.max_position_embeddings),
@@ -517,15 +556,7 @@ class HFBackend:
         return out.last_hidden_state
 
     def head(self, model, hidden_sel: torch.Tensor, *, upcast: bool = False) -> torch.Tensor:
-        logits = model.lm_head(hidden_sel)
-        s = getattr(model.config, "logits_softcap", None)
-        if s is not None:  # standard HF tanh formula (e.g. Gemma3)
-            logits = logits / s
-            logits = torch.tanh(logits)
-            logits = logits * s
-        if upcast:
-            logits = logits.float()
-        return logits
+        return _project_logits(model.lm_head, hidden_sel, self.project, model.config.vocab_size, upcast)
 
     # -- attention substitution ---------------------------------------- #
 

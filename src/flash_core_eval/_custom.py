@@ -11,7 +11,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .layout import _default_positions, _default_segments
-from .model import Capabilities, ModelGeometry, UnsupportedModelError, normalize_window, validate_rope
+from .model import Capabilities, ModelGeometry, UnsupportedModelError, _project_logits, normalize_window, validate_rope
 
 
 def _targets(model, path):
@@ -54,6 +54,8 @@ class _Hidden(Exception):
 
 @dataclass
 class CustomBackend:
+    _flat_head = False
+
     attention: str
     rope: str | tuple[str, str] | None = None
     lm_head: str = "lm_head"
@@ -159,10 +161,8 @@ class CustomBackend:
         return self.output_head().weight.dtype
 
     def head(self, model, hidden_sel, *, upcast=False):
-        head = self.output_head()
-        logits = head(hidden_sel) if self.project is None else self.project(head, hidden_sel)
-        logits = logits[..., :self.vocab_size]
-        return logits.float() if upcast else logits
+        return _project_logits(self.output_head(), hidden_sel, self.project, self.vocab_size, upcast,
+                               flat=self._flat_head)
 
     def trunk(self, model, input_ids, positions):
         with ExitStack() as stack:
@@ -174,14 +174,33 @@ class CustomBackend:
                     _replace(stack, obj, name, cache.index_select(self.rope_axis, positions[0].to(cache.device)))
             kwargs = {self.positions: positions} if self.positions else {}
             if self.project is None:
-                # The identity check rejects undeclared postprocessing.
-                bypass = nn.Identity()
+                # Keep the actual hidden tensor out of reach of in-place logit transforms.
+                marker = object()
                 seen = []
-                bypass.register_forward_hook(lambda _, args, out: seen.append(out))
+                message = "forward must return the head output directly or supply project(head, hidden)"
+
+                def capture(_, args, hidden):
+                    if seen:
+                        raise UnsupportedModelError(message)
+                    seen.append(hidden)
+                    return marker
+
+                bypass = nn.Identity()
+                bypass.register_forward_hook(capture)
                 _replace(stack, *self.output, bypass)
-                hidden = model(input_ids, **kwargs)
-                if len(seen) != 1 or hidden is not seen[0]:
-                    raise UnsupportedModelError("forward must return the head output directly")
+                try:
+                    output = model(input_ids, **kwargs)
+                except AttributeError as exc:
+                    if exc.obj is marker:
+                        raise UnsupportedModelError(message) from exc
+                    raise
+                except TypeError as exc:
+                    if seen:
+                        exc.add_note(message)
+                    raise
+                if not seen or output is not marker:
+                    raise UnsupportedModelError(message)
+                hidden = seen[0]
             else:
                 def stop(head, args, kwargs):
                     inputs = (*args, *kwargs.values())
