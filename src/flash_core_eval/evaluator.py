@@ -373,8 +373,12 @@ class FlashCoreEval:
         self.requested = cfg
         self.config = copy(cfg).validate()
         self.adapter, self.tokenizer, self.device = _resolve_adapter(model, tokenizer, self.config)
-        if self.config.strategy in ("packed", "packed-multi") and isinstance(self.adapter.backend, HFBackend):
-            self.adapter.backend.validate_packed(self.adapter.model)
+        backend = self.adapter.backend
+        if isinstance(backend, HFBackend):
+            if backend.attention_mode == "native" and self.config.attention_backend != "native":
+                raise UnsupportedModelError('attention="native" requires independent rows and the native backend')
+            if self.config.strategy in ("packed", "packed-multi"):
+                backend.validate_packed(self.adapter.model)
         self.config.device_mesh.device = self.device
         if self.adapter.vocab_range is not None and self.config.device_mesh.tp is None:
             raise EvaluatorError("vocabulary shards require an explicit TP group")
@@ -886,12 +890,15 @@ def _identity(monitor, ds, supplied, order, table, config, sidecar):
                  cfg.stratified_cap, cfg.seed, cfg.alpha, cfg.strict, monitor.context,
                  cfg.strategy, cfg.routing, cfg.share_prefix, cfg.omit_suffix, cfg.direct_schedule,
                  cfg.scoring, monitor.attention.name, tuple(b.name for b in monitor.scoring),
+                 getattr(adapter.backend, "attention_mode", None),
                  callable(getattr(adapter.backend, "project", None)), adapter.capabilities,
                  adapter.compute_dtype, adapter.vocab_size, D.get_pad_token_id(monitor.tokenizer))
     return hashlib.sha256(repr(semantics).encode()).digest()
 
 
 def _automatic_attention(monitor):
+    if getattr(monitor.adapter.backend, "attention_mode", None) == "native":
+        return {}
     device = monitor.device
     if device.type == "mps":
         return {"attention_backend": "metal"}
@@ -918,14 +925,12 @@ def _setup(monitor, dataset, options, auto_attention=False):
             if options.get("strategy", "auto") == "auto" and monitor.config.strategy == "combined":
                 options = {**options, **_automatic_attention(monitor)}
         if options:
+            if (getattr(monitor.adapter.backend, "attention_mode", None) == "native"
+                    and options.get("strategy") == "ordinary" and options.get("attention_backend") is None):
+                options = dict(options, attention_backend="native")
             cfg = replace(monitor.requested, **options)
             monitor = copy(monitor)
-            try:
-                monitor._configure(monitor.adapter, monitor.tokenizer, cfg)
-            except UnsupportedModelError as exc:
-                if not auto_attention or "attention_backend" not in options:
-                    raise
-                raise UnsupportedBackendError(str(exc)) from exc
+            monitor._configure(monitor.adapter, monitor.tokenizer, cfg)
             mesh = cfg.device_mesh
         cfg, adapter, tokenizer = monitor.config, monitor.adapter, monitor.tokenizer
         ctx = monitor.context

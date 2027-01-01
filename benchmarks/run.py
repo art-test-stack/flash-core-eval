@@ -69,7 +69,7 @@ def _previous(path, identity):
     with path.open() as stream:
         for line in stream:
             row = json.loads(line)
-            if any(row[k] != v for k, v in identity.items()):
+            if any(k not in row or row[k] != v for k, v in identity.items()):
                 raise ValueError("evidence belongs to another checkpoint, workload or measurement setup")
             if row["status"] == "complete":
                 rows[row["engine"], row["batch_size"]] = row
@@ -92,6 +92,9 @@ def benchmark(adapter, dataset, evaluators=None, *, checkpoint=None, repeats=3, 
     digest = dataset.content_digest()
     flash_options = flash_options or {}
     identity = dict(checkpoint=checkpoint, config=dataset.config, context=context,
+                    attention_mode=getattr(adapter.backend, "attention_mode", None),
+                    native_attention=adapter.capabilities.attn_impl,
+                    projection_callback=callable(getattr(adapter.backend, "project", None)),
                     workload=data.content_digest() if excluded else digest, source_workload=digest,
                     dtype=str(adapter.compute_dtype), device=str(adapter.device), softmax_dtype=softmax_dtype,
                     accelerator=torch.cuda.get_device_name(adapter.device) if adapter.device.type == "cuda" else None,
@@ -148,6 +151,7 @@ def _parse_args(argv=None):
     model.add_argument("--model", help=f"Hugging Face model ID (default: {DEFAULT_MODEL})")
     model.add_argument("--checkpoint", type=Path, help="local model and tokenizer directory")
     parser.add_argument("--project", choices=["head"], help="declare direct output logits for another HF checkpoint")
+    parser.add_argument("--attention", choices=["standard", "native"], help="declare HF attention compatibility")
     size = parser.add_mutually_exclusive_group(required=True)
     size.add_argument("--questions", type=int, help="total stock CORE questions, balanced across tasks")
     size.add_argument("--full", dest="questions", action="store_const", const="all")
@@ -165,8 +169,11 @@ def _parse_args(argv=None):
         args.model = DEFAULT_MODEL
     if args.model == DEFAULT_MODEL:
         args.project = RELEASE["project"]
+        args.attention = args.attention or RELEASE["attention"]
     elif args.project is None:
         parser.error("declare --project head for direct logits or use the Python API for transformed outputs")
+    elif args.attention is None:
+        parser.error("declare --attention standard for compatible substitution or --attention native")
     args.evaluators = {e: n for i, (e, n) in enumerate(DEFAULTS.items())
                        if (not args.engine or e in args.engine) and args.cell in (None, i)}
     if not args.evaluators:
@@ -195,7 +202,7 @@ def _load(args):
                 digest.update(f.name.encode() + file_digest(stream, "sha256").digest())
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(path, local_files_only=True, dtype=torch.bfloat16)
-    return ModelAdapter(model.to(device), tokenizer, project=args.project), digest.hexdigest()
+    return ModelAdapter(model.to(device), tokenizer, project=args.project, attention=args.attention), digest.hexdigest()
 
 
 def main(argv=None):

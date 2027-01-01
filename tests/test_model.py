@@ -146,7 +146,7 @@ def make_gptlab_adapter(**overrides):
 
 def make_hf_adapter(**kw):
     model, tok = make_hf_model(**kw)
-    return ModelAdapter(model, tok, project="head"), model
+    return ModelAdapter(model, tok, attention="standard", project="head"), model
 
 
 def _ids(B, T, vocab, seed=7):
@@ -518,7 +518,7 @@ def test_hf_packed_rejects_missing_rotary_module():
     model, tok = make_hf_model()
     model.model.rotary_emb = None
     with pytest.raises(UnsupportedModelError, match="rotary_emb"):
-        FlashCoreEval(ModelAdapter(model, tok, project="head"), batch_size=4).prepare_eval(strategy="packed")
+        FlashCoreEval(ModelAdapter(model, tok, attention="standard", project="head"), batch_size=4).prepare_eval(strategy="packed")
 
 
 @pytest.mark.parametrize("backend", ["hf", "gptlab"])
@@ -603,7 +603,7 @@ def test_hf_packed_positions_parity(implementation):
             pytest.skip("native eager bypasses the substitution registry")
     model, tok = make_hf_model()
     model.config._attn_implementation = implementation
-    adapter = ModelAdapter(model, tok, project="head")
+    adapter = ModelAdapter(model, tok, attention="standard", project="head")
     vocab = adapter.vocab_size
     prefix, b1, b2, packed, segments, positions = _packed_case(vocab)
     T = packed.numel()
@@ -632,7 +632,7 @@ def test_hf_injected_path_avoids_native_dense_mask_and_restores_state(monkeypatc
         pytest.skip("Transformers mask registry unavailable")
     model, tok = make_hf_model()
     model.config._attn_implementation = implementation
-    adapter = ModelAdapter(model, tok, project="head")
+    adapter = ModelAdapter(model, tok, attention="standard", project="head")
     _, _, _, packed, segments, positions = _packed_case(adapter.vocab_size)
     native_mask = masks[implementation]
     allocated = []
@@ -677,7 +677,7 @@ def test_hf_rejects_registry_bypass_before_returning_packed_states(monkeypatch, 
         pytest.skip("Transformers registry-based eager attention unavailable")
     model, tok = make_hf_model()
     model.config._attn_implementation = "eager"
-    adapter = ModelAdapter(model, tok, project="head")
+    adapter = ModelAdapter(model, tok, attention="standard", project="head")
     before_attention, before_masks = dict(attention._local_mapping), dict(masks._local_mapping)
     before_hooks = dict(model.model._forward_hooks)
     for i in bypassed_layers:
@@ -759,7 +759,7 @@ def test_reject_gptlab_rope_type_variants():
 def test_reject_hf_dynamic_rope():
     model, tok = make_hf_model(rope_parameters={"rope_type": "dynamic", "factor": 8.0})
     with pytest.raises(UnsupportedModelError, match="rope_type"):
-        ModelAdapter(model, tok, project="head")
+        ModelAdapter(model, tok, attention="standard", project="head")
 
 
 def test_legacy_rope_and_native_flash_checks():
@@ -769,19 +769,66 @@ def test_legacy_rope_and_native_flash_checks():
     for kind in ("dynamic", "yarn", "longrope"):
         cfg = SimpleNamespace(rope_scaling={"type": kind})
         with pytest.raises(UnsupportedModelError, match="rope_type"):
-            HFBackend(project="head").validate(SimpleNamespace(config=cfg))
+            HFBackend(attention="standard", project="head").validate(SimpleNamespace(config=cfg))
     model, tok = make_hf_model()
     for impl in ("flash_attention_3", "flash_attention_4"):
         model.config._attn_implementation = impl
         with pytest.raises(UnsupportedModelError, match="BF16 CUDA"):
-            ModelAdapter(model, tok, project="head")
+            ModelAdapter(model, tok, attention="standard", project="head")
 
 
-def test_reject_hf_attn_softcap_sdpa():
-    model, tok = make_hf_model()
-    model.config.attn_softcap = 30.0  # native sdpa registry raises for softcap
-    with pytest.raises(UnsupportedModelError, match="attn_softcap"):
-        ModelAdapter(model, tok, project="head")
+@pytest.mark.parametrize("argument", [
+    {"attention_mask": torch.ones(1, 1, 2, 2, dtype=torch.bool)},
+    {"position_bias": torch.arange(2).float()[None, None, None]},
+    {"is_causal": False}, {"sliding_window": 2}, {"s_aux": torch.ones(2)},
+])
+def test_hf_rejects_unrepresentable_substitution(argument):
+    adapter, model = make_hf_adapter()
+    module = model.model.layers[0].self_attn
+
+    def change(_, args, kwargs):
+        return args, {**kwargs, **argument}
+
+    with module.register_forward_pre_hook(change, with_kwargs=True), pytest.raises(UnsupportedModelError):
+        adapter.forward_hidden(torch.tensor([[1, 2]]), attention_op=torch_shared_prefix_attn)
+
+
+def test_hf_exclusive_override_and_partial_install(monkeypatch):
+    from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS as masks
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS as attention
+
+    adapter, model = make_hf_adapter()
+    other, _ = make_hf_model()
+    ids = torch.tensor([[1, 2]])
+    native = other(ids).logits
+    model.train()
+    model.model.layers[0].eval()
+    monkeypatch.setitem(masks._local_mapping, "sdpa", masks["sdpa"])
+
+    def state():
+        return (dict(masks._local_mapping), dict(attention._local_mapping),
+                dict(model.model._forward_hooks), [m.training for m in model.modules()])
+
+    before = state()
+    install = type(masks).__setitem__
+
+    def fail(registry, key, value):
+        install(registry, key, value)
+        raise RuntimeError("mask install failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(masks), "__setitem__", fail)
+        with pytest.raises(RuntimeError, match="mask install"):
+            adapter.forward_hidden(ids, attention_op=torch_shared_prefix_attn)
+    assert state() == before
+    with adapter.attention_override(torch_shared_prefix_attn):
+        with pytest.raises(UnsupportedModelError, match="exclusive|intercept"):
+            other(ids)
+        with pytest.raises(UnsupportedModelError, match="nested"):
+            adapter.forward_hidden(ids, attention_op=torch_shared_prefix_attn)
+        adapter.forward_hidden(ids)
+    assert state() == before
+    torch.testing.assert_close(other(ids).logits, native)
 
 
 def test_reject_packed_width_over_capacity():
@@ -1198,7 +1245,7 @@ def test_hf_native_eager_bypass_rejected_and_restored():
         pytest.skip("registry-dispatched eager is covered by parity tests")
     model, tok = make_hf_model()
     model.config._attn_implementation = "eager"
-    adapter = ModelAdapter(model, tok, project="head")
+    adapter = ModelAdapter(model, tok, attention="standard", project="head")
     ids = torch.tensor([[1, 2, 3, 4]])
     native = adapter.forward_hidden(ids).hidden
     mapping = dict(attention._local_mapping)

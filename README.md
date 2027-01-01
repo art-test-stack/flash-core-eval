@@ -49,12 +49,12 @@ pip install 'flash-core-eval[hopper]==0.1.0b1'
 
 ## Use it in your training loop
 
-Bind your live Hugging Face model and tokenizer once. Use `project="head"` only when the model returns the output head's logits directly. For scaling, softcapping or other final operations, [declare the complete projection](docs/usage.md#output-projection). Reuse the evaluator between training steps.
+Bind your live Hugging Face model and tokenizer once. Use `project="head"` only when the model returns the output head's logits directly. For scaling, softcapping or other final operations, [declare the complete projection](docs/usage.md#output-projection). Use [`attention="standard"`](docs/usage.md#attention-and-rotary-positions) for compatible causal substitution or `attention="native"` for independent causal rows. Evaluate between training steps. Pause other forwards that share the model or the Transformers registries during interception.
 
 ```python
 from flash_core_eval import FlashCoreEval, ModelAdapter
 
-adapter = ModelAdapter(model, tokenizer, project="head")
+adapter = ModelAdapter(model, tokenizer, attention="standard", project="head")
 evaluator = FlashCoreEval(adapter, max_per_task=128, batch_size=96)
 evaluator.prepare_eval()  # Optional. The first evaluate() can prepare the plan.
 
@@ -85,7 +85,7 @@ model = AutoModelForCausalLM.from_pretrained(
     name, dtype=torch.bfloat16, attn_implementation="sdpa"
 ).to("cuda")
 
-adapter = ModelAdapter(model, tokenizer, project="head")
+adapter = ModelAdapter(model, tokenizer, attention="standard", project="head")
 evaluator = FlashCoreEval(adapter, max_per_task=128, batch_size=96, max_seq_len=4096)
 evaluator.prepare_eval()
 evaluator.evaluate().print_summary()
